@@ -8,10 +8,10 @@
 
 import type { StorageBackend } from './storage.js';
 import type { StorageMode } from './config.js';
-import { getDb, computeExpiresAt, ftsUpsert, ftsDelete, ftsSearch } from './local-db.js';
+import { getDb, computeExpiresAt, ftsUpsert, ftsDelete, ftsSearch, ftsIndexedText, scrubDeleted } from './local-db.js';
 import { UPSELL } from './upsell.js';
 import { VERSION } from './config.js';
-import { encrypt, decrypt, isEncryptionEnabled, getEncryptionInfo } from './encryption.js';
+import { encrypt, decrypt, tryDecrypt, isEncryptionEnabled, getEncryptionInfo } from './encryption.js';
 
 // Stop words — common English words that add noise to keyword search
 const STOP_WORDS = new Set([
@@ -85,6 +85,27 @@ const MILESTONE_MESSAGES: Record<number, string> = {
   250: `250 memories! You're clearly getting value from CogmemAi. At this scale, local keyword search is leaving a lot on the table. Cloud mode's semantic search, Ai-powered consolidation, and auto-skills would transform these 250 facts into an intelligent knowledge system. Hybrid mode gives you local speed + cloud brains. Free tier: ${UPGRADE_URL}`,
   500: `500 memories — you're a CogmemAi champion! Consider upgrading to cloud or hybrid mode for the full experience: semantic search across all 500 memories, auto-skills that learn your patterns, knowledge graph connections, and portability across all your devices and editors. Free tier: ${UPGRADE_URL}`,
 };
+
+/**
+ * Remove memories whose TTL has passed, and their search index entries with
+ * them. The plain DELETE this replaces left every expired memory searchable
+ * in the index (reported privately 2026-12-02).
+ */
+function purgeExpired(db: ReturnType<typeof getDb>): void {
+  const expired = db.prepare(
+    "SELECT id FROM memories WHERE expires_at IS NOT NULL AND expires_at < datetime('now')"
+  ).pluck().all() as number[];
+  if (expired.length === 0) return;
+
+  const remove = db.prepare('DELETE FROM memories WHERE id = ?');
+  db.transaction(() => {
+    for (const id of expired) {
+      ftsDelete(id); // before the row goes: see ftsDelete
+      remove.run(id);
+    }
+  })();
+  scrubDeleted();
+}
 
 export class LocalStorage implements StorageBackend {
   readonly mode: StorageMode = 'local';
@@ -170,7 +191,7 @@ export class LocalStorage implements StorageBackend {
     const tag = body.tag ? String(body.tag) : null;
 
     // Remove expired memories first
-    db.prepare("DELETE FROM memories WHERE expires_at IS NOT NULL AND expires_at < datetime('now')").run();
+    purgeExpired(db);
 
     // ── Try FTS5 search first (much better quality than keyword includes) ──
     const ftsHits = ftsSearch(query, limit * 3);
@@ -347,7 +368,7 @@ export class LocalStorage implements StorageBackend {
     const limit = Number(params.limit) || 25;
 
     // Remove expired memories
-    db.prepare("DELETE FROM memories WHERE expires_at IS NOT NULL AND expires_at < datetime('now')").run();
+    purgeExpired(db);
 
     // Build conditions
     const conditions: string[] = [];
@@ -517,10 +538,22 @@ export class LocalStorage implements StorageBackend {
     db.prepare('DELETE FROM feedback WHERE memory_id = ?').run(id);
     ftsDelete(id);
     const result = db.prepare('DELETE FROM memories WHERE id = ?').run(id);
+    if (result.changes > 0) scrubDeleted();
     return { success: result.changes > 0, deleted_id: id };
   }
 
   async updateMemory(id: number, body: Record<string, unknown>): Promise<unknown> {
+    const { result, reindexed } = this.applyUpdate(id, body);
+    // The replaced text must not stay readable in the index or the log.
+    if (reindexed) scrubDeleted();
+    return result;
+  }
+
+  /**
+   * One update, without the scrub that follows it, so bulkUpdate can scrub
+   * once for the whole batch instead of once per row.
+   */
+  private applyUpdate(id: number, body: Record<string, unknown>): { result: unknown; reindexed: boolean } {
     const db = getDb();
     const fields: string[] = [];
     const values: unknown[] = [];
@@ -547,47 +580,68 @@ export class LocalStorage implements StorageBackend {
     }
 
     if (fields.length === 0) {
-      return { success: false, error: 'No fields to update' };
+      return { result: { success: false, error: 'No fields to update' }, reindexed: false };
     }
 
     fields.push("updated_at = datetime('now')");
     values.push(id);
 
+    // Only these four fields are in the search index.
+    const indexedFieldChanged = ['content', 'subject', 'category', 'tags'].some(f => updatedFields.includes(f));
+    // What the index holds now, read before the row changes (see ftsUpsert).
+    const previous = indexedFieldChanged ? ftsIndexedText(id) : null;
+
     db.prepare(`UPDATE memories SET ${fields.join(', ')} WHERE id = ?`).run(...values);
 
     // Sync FTS5 index with updated data
-    const updated = db.prepare('SELECT subject, content, category, tags FROM memories WHERE id = ?').get(id) as {
-      subject: string; content: string; category: string; tags: string;
-    } | undefined;
-    if (updated) {
-      ftsUpsert(id, updated.subject || '', decrypt(updated.content) || '', updated.category || '', updated.tags || '');
+    let reindexed = false;
+    if (indexedFieldChanged) {
+      const updated = db.prepare('SELECT subject, content, category, tags FROM memories WHERE id = ?').get(id) as {
+        subject: string; content: string; category: string; tags: string;
+      } | undefined;
+      // The content was not necessarily part of this update, so it may be a
+      // value the current key cannot open. Then the index entry is left as it
+      // is: indexing ciphertext would help nobody.
+      const plain = updated ? tryDecrypt(updated.content || '') : null;
+      if (updated && plain && plain.ok) {
+        ftsUpsert(id, updated.subject || '', plain.text || '', updated.category || '', updated.tags || '', previous);
+        reindexed = true;
+      }
     }
 
-    return { success: true, updated_fields: updatedFields };
+    return { result: { success: true, updated_fields: updatedFields }, reindexed };
   }
 
   async bulkDelete(ids: number[]): Promise<unknown> {
     const db = getDb();
     const placeholders = ids.map(() => '?').join(',');
-    db.prepare(`DELETE FROM memory_tags WHERE memory_id IN (${placeholders})`).run(...ids);
-    db.prepare(`DELETE FROM feedback WHERE memory_id IN (${placeholders})`).run(...ids);
-    const result = db.prepare(`DELETE FROM memories WHERE id IN (${placeholders})`).run(...ids);
-    return { success: true, deleted_count: result.changes };
+    const deleted = db.transaction(() => {
+      // Index entries first, while the rows can still be read (see ftsDelete).
+      // Bulk delete used to leave them all behind, still searchable.
+      for (const id of ids) ftsDelete(Number(id));
+      db.prepare(`DELETE FROM memory_tags WHERE memory_id IN (${placeholders})`).run(...ids);
+      db.prepare(`DELETE FROM feedback WHERE memory_id IN (${placeholders})`).run(...ids);
+      return db.prepare(`DELETE FROM memories WHERE id IN (${placeholders})`).run(...ids).changes;
+    })();
+    if (deleted > 0) scrubDeleted();
+    return { success: true, deleted_count: deleted };
   }
 
   async bulkUpdate(updates: unknown[]): Promise<unknown> {
     const results: Array<{ memory_id: number; success: boolean }> = [];
+    let reindexedAny = false;
     for (const update of updates as Array<Record<string, unknown>>) {
       const id = Number(update.memory_id);
       if (!id) continue;
       const { memory_id: _id, ...body } = update;
       try {
-        await this.updateMemory(id, body);
+        if (this.applyUpdate(id, body).reindexed) reindexedAny = true;
         results.push({ memory_id: id, success: true });
       } catch {
         results.push({ memory_id: id, success: false });
       }
     }
+    if (reindexedAny) scrubDeleted();
     return { results, updated_count: results.filter(r => r.success).length };
   }
 
@@ -654,6 +708,16 @@ export class LocalStorage implements StorageBackend {
           Number(mem.importance) || 5,
           String(mem.scope || 'project'),
           projectId || mem.project_id || null,
+          JSON.stringify(tags),
+        );
+
+        // Imported memories were never added to the search index before, so
+        // search could not find them (reported privately 2026-12-02).
+        ftsUpsert(
+          Number(result.lastInsertRowid),
+          String(mem.subject || ''),
+          content,
+          String(mem.category || 'general'),
           JSON.stringify(tags),
         );
 

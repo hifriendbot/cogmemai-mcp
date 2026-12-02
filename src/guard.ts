@@ -17,7 +17,10 @@
  *    names the deliberate path forward, usually "run it yourself".
  * 3. JUDGE STRUCTURE, NOT DATA. Quoted strings and heredoc bodies are
  *    stripped before the structural rules run, so echoing a dangerous
- *    command into a notes file is not the same as running it.
+ *    command into a notes file is not the same as running it. A quoted
+ *    single word is still an argument (`git push --force 'main'`) and a
+ *    `$(...)` inside double quotes still runs, so the rules that read
+ *    arguments keep those two (see argSkeleton).
  * 4. JUDGE WHAT WILL ACTUALLY RUN. The payload of `ssh host "..."`,
  *    `bash -c "..."` and a heredoc fed to a shell executes on the far side
  *    exactly as written, so it is judged as if typed directly.
@@ -49,8 +52,10 @@ export interface MemoryRule {
 }
 
 // Paths that are safe to delete recursively: scratch space, build output,
-// dependency trees.
-const DISPOSABLE = /(\/tmp\/|\\temp\\|\/temp\/|scratchpad|node_modules|\.next|\/build\/|\\build\\|dist\/|\.cache|AppData\\Local\\Temp)/i;
+// dependency trees. node_modules, build, dist, .next and .cache count as
+// whole path segments, with or without a trailing slash:
+// `/var/www/node_modules_backup` is not a dependency tree.
+const DISPOSABLE = /(\/tmp\/|\\temp\\|\/temp\/|scratchpad|(?<![\w.-])(?:node_modules|build|dist)(?![\w.-])|dist\/|(?<![\w-])\.(?:next|cache)(?![\w.-])|AppData\\Local\\Temp)/i;
 
 // Destructive SQL verbs. Presence alone is not damning; context decides.
 const SQL_DESTRUCTIVE = /\b(DELETE\s+FROM|DROP\s+(?:TABLE|DATABASE)|TRUNCATE|UPDATE\s+\w+\s+SET)\b/i;
@@ -58,10 +63,6 @@ const SQL_DESTRUCTIVE = /\b(DELETE\s+FROM|DROP\s+(?:TABLE|DATABASE)|TRUNCATE|UPD
 // A database client invocation: the statement is aimed at a real database
 // rather than living in a string in some file.
 const DB_CLIENT = /\b(wp\s+db\s+query|wp\s+db\s+cli|mysql\b|mariadb\b|psql\b|sqlite3\b)/i;
-
-// Server-wide worker processes. Killing these by name on a shared host aborts
-// every in-flight request on every site the account serves.
-const SHARED_WORKERS = /\b(pkill|killall)\b[^|;&]*\b(lsphp|php-fpm|php_fpm|httpd|apache2|nginx|litespeed|lsws|mysqld|mariadbd|postgres)\b/i;
 
 // Wrappers whose quoted argument is itself a command that will run somewhere.
 const SSH_INVOCATION = /\bssh\s+(?:-[a-zA-Z]\s*\S*\s+)*(?:\S+@)?[\w.\-]+\s+/g;
@@ -115,18 +116,306 @@ export function unwrap(command: string, skeleton: string): Array<{ label: string
   return out;
 }
 
+// ── Static rules: reading arguments ───────────────────────────
+//
+// stripQuoted answers "what is shell structure here". Five of the six static
+// rules also read arguments, and an argument can be quoted. Reported
+// privately 2026-12-02: `git push --force 'main'` and `pkill -f "nginx"`
+// passed because the quoted word was stripped along with the data, and each
+// of the five rules could be walked around with an ordinary respelling.
+
+const R = String.raw;
+const BT = '`';
+
+/** Stands in for a quoted string that is data: an operand is there, its contents are not judged. */
+const OPAQUE = '\u0001';
+const SINGLE_WORD = /^[\w@%+=:,.\/~-]+$/;
+// Inside double quotes a variable is still part of the word: "$TMP/build", "${PID}".
+const SINGLE_WORD_WITH_VARIABLES = /^[\w@%+=:,.\/~${}-]+$/;
+const LIVE_IN_DOUBLE_QUOTES = /\$\([^()]*\)|`[^`]*`|\$\{?\w+\}?/g;
+
+/**
+ * The command as the argument-reading rules see it. Quotes pair up exactly as
+ * they do in stripQuoted, and then:
+ *  - a quoted single word ('main', "nginx", "/var/www/x", "$TMP/x") is kept,
+ *    quotes and all, so it can be read as an argument but never mistaken for
+ *    a command;
+ *  - a $(...), a backtick substitution or a $VAR inside a longer double-quoted
+ *    string still expands when the command runs, so it is lifted out;
+ *  - every other quoted string and every heredoc body is data.
+ * A backslash at the end of a line continues the command, so the two lines
+ * are read as one, and a trailing `# comment` is not an argument.
+ */
+function argSkeleton(command: string): string {
+  let out = command.replace(HEREDOC, ' ').replace(/\\\r?\n/g, ' ');
+  out = out.replace(/'([^']*)'/g, (quoted: string, body: string) => (SINGLE_WORD.test(body) ? quoted : OPAQUE));
+  out = out.replace(/"([^"]*)"/g, (quoted: string, body: string) => {
+    if (SINGLE_WORD_WITH_VARIABLES.test(body)) return quoted;
+    const live = body.match(LIVE_IN_DOUBLE_QUOTES);
+    if (!live) return OPAQUE;
+    // "$(pwd)"/node_modules is one word; anything longer is set apart.
+    return live.length === 1 && live[0] === body ? body : ` ${live.join(' ')} `;
+  });
+  return out.replace(/(^|\s)#[^\n]*/g, '$1');
+}
+
+const unquote = (s: string): string => s.replace(/['"]/g, '');
+
+// Where a command name can stand: at the start, after ; & | ( ) { } or a
+// newline, after $( or a backtick, behind a wrapper that runs its arguments,
+// behind a shell keyword, or as the remote command of an unquoted ssh.
+// Variable assignments, a backslash and a path prefix may come first.
+const COMMAND_POSITION =
+  R`(?:^|[;&|(){}\n]|\$\(|` + BT +
+  R`|\b(?:sudo|doas)\b(?:\s+-[a-zA-Z]*[ugpCDRTUrth]\s+\S+|\s+--?[\w-]*(?:=\S+)?)*\s` +
+  R`|\b(?:env|nohup|nice|ionice|time|timeout|exec|builtin|setsid|stdbuf|watch|xargs|command(?!\s+-\w*[vV]))\b(?:\s+-\S+|\s+\d[\w.]*|\s+\{\})*\s` +
+  R`|\b(?:do|then|else|elif|if|while|until)\s` +
+  R`|\bssh\b(?:\s+-[a-zA-Z0-9]+(?:\s+[^\s-]\S*)?)*\s+(?:\S+@)?[\w.-]+\s` +
+  R`)[^\S\n]*(?:\w+=\S*\s+)*\\?(?:[\w.~-]*\/)*`;
+
+// A command word that is not part of a longer word and not quoted. Rules 3
+// and 6 use this instead of COMMAND_POSITION: they have always matched the
+// word wherever it stands, and narrowing that would turn any unlisted wrapper
+// (`flock x rm -rf ...`) into a way past them.
+const WORD_START = R`(?:^|[\s;&|(){}\\\/` + BT + R`])`;
+
+// Rule 1 ────────────────────────────────────────────────────────
+// The pipeline that did the damage, matched as it always was.
+const CRON_PIPELINE = /crontab\s+-\s*$|crontab\s+-\s*[;&|]|\|\s*crontab\s+-/;
+const CRONTAB = COMMAND_POSITION + R`crontab(?![\w.-])`;
+const CRON_OPTION = R`(?:\s+-u\s*\S+|\s+-[a-zA-Z]+\b)`;
+const AFTER_WORD = R`(?=\s|$|[;&|<>)])`;
+// `crontab -` with options in between: the new table is read from stdin.
+const CRON_FROM_STDIN = new RegExp(CRONTAB + CRON_OPTION + R`*\s+-` + AFTER_WORD);
+// No operand at all, so the new table comes from a pipe, a `<` redirect or a
+// heredoc. -u, -i and -s do not choose an action, so they do not count.
+const CRON_BARE = new RegExp(CRONTAB + R`(?:\s+-u\s*\S+|\s+-[is]+\b)*\s*(?=$|[;&|<>)#\n]|\d+[<>])`);
+// -r removes the table and -e opens it in an editor, alone or in a cluster such as -ir.
+const CRON_REMOVE_OR_EDIT = new RegExp(CRONTAB + CRON_OPTION + R`*?\s+-(?!u)[a-zA-Z]*[re][a-zA-Z]*` + AFTER_WORD);
+
+// Rule 3 ────────────────────────────────────────────────────────
+const SUBSTITUTION = R`\$\([^()]*\)|` + BT + R`[^` + BT + R`]*` + BT;
+const RM_INVOCATION = new RegExp(WORD_START + R`rm(?=\s|$)((?:` + SUBSTITUTION + R`|[^;&|\n)])*)`, 'g');
+const SHELL_WORD = new RegExp(R`(?:` + SUBSTITUTION + R`|\S)+`, 'g');
+const REDIRECTION = /(?:^|\s)\d*(?:>>?|<)\s*\S*/g;
+// A `..` path segment: wherever the path starts, it does not end there.
+const TRAVERSAL = /(?:^|[\/\\{,])\.\.(?:[\/\\},]|$)/;
+// A lockfile named beside node_modules is regenerated by the next install, and
+// `rm -rf node_modules package-lock.json` is the usual clean reinstall.
+const LOCKFILE = /(?:^|[\/\\])(?:package-lock\.json|npm-shrinkwrap\.json|yarn\.lock|pnpm-lock\.yaml)$/;
+const disposable = (path: string): boolean => (DISPOSABLE.test(path) || LOCKFILE.test(path)) && !TRAVERSAL.test(path);
+
+/** True when a recursive rm names anything that is not plainly scratch, build output or a dependency tree. */
+function deletesOutsideDisposable(args: string): boolean {
+  for (const m of args.matchAll(RM_INVOCATION)) {
+    const words = (m[1].replace(REDIRECTION, ' ').match(SHELL_WORD) || []).map(unquote);
+    const end = words.indexOf('--');
+    const head = end >= 0 ? words.slice(0, end) : words;
+    const flags = head.filter((w) => w.startsWith('-'));
+    const operands = head.filter((w) => !w.startsWith('-')).concat(end >= 0 ? words.slice(end + 1) : []);
+    if (!flags.some((f) => /^-[a-zA-Z]*[rR]/.test(f) || (f.length > 2 && '--recursive'.startsWith(f)))) continue;
+    if (operands.length === 0) {
+      // Nothing is named here, so the paths arrive from the pipeline in front
+      // (`find /tmp/x ... | xargs rm -rf`). Judge where that pipeline looks.
+      const before = args.slice(0, m.index!);
+      const feed = before.slice(Math.max(before.lastIndexOf(';'), before.lastIndexOf('&'), before.lastIndexOf('\n')) + 1);
+      if (!disposable(feed)) return true;
+    } else if (!operands.every(disposable)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Rule 4 ────────────────────────────────────────────────────────
+// `git push`, with any global options (-c name=value, -C path, --no-pager) in between.
+const GIT_PUSH = new RegExp(R`(?<!['"\w-])git(?:\.exe)?(?:\s+-\S+(?:\s+[^\s-]\S*)?)*\s+['"]?push['"]?(?=\s|$)([^;&|\n]*)`, 'g');
+// --force, or a short cluster that holds f. Not --force-with-lease and not --force-if-includes.
+const FORCE_FLAG = /(?:^|\s)(?:--force(?=\s|$)|-[a-zA-Z]*f[a-zA-Z]*(?=\s|$))/;
+const SHARED_BRANCH = R`(?:main|master|prod|production)`;
+// The branch as a whole ref: `main`, `HEAD:main`, `refs/heads/main`. Not `fix-main-menu`.
+const SHARED_REF = new RegExp(R`(?:^|[\s:+\/])` + SHARED_BRANCH + R`(?=\s|$|:)`);
+// A leading + forces that one ref with no flag at all: `+main`, `+HEAD:main`.
+const PLUS_REF = new RegExp(R`(?:^|\s)\+(?:[^\s:]*:)?(?:[\w.-]*\/)*` + SHARED_BRANCH + R`(?=\s|$)`);
+
+function forcePushesSharedBranch(args: string): boolean {
+  for (const m of args.matchAll(GIT_PUSH)) {
+    const pushArgs = unquote(m[1]);
+    if ((FORCE_FLAG.test(pushArgs) && SHARED_REF.test(pushArgs)) || PLUS_REF.test(pushArgs)) return true;
+  }
+  return false;
+}
+
+// Rule 5 ────────────────────────────────────────────────────────
+const DOWNLOAD = R`\b(?:curl|wget)(?:\.exe)?(?![\w-])`;
+const PATH_PREFIX = R`(?:[\w.~-]*\/)*`;
+// sudo, env and the like in front of the interpreter change who runs it, not what runs.
+const RUN_AS =
+  R`(?:` + PATH_PREFIX + R`(?:sudo|doas)(?:\s+-[a-zA-Z]*[ugpCDRTUrth]\s+\S+|\s+--?[\w-]*(?:=\S+)?)*\s+` +
+  R`|` + PATH_PREFIX + R`env(?:\s+-\S+|\s+\w+=\S*)*\s+` +
+  R`|(?:command|exec|nohup|time|nice|ionice|stdbuf|timeout|busybox)(?:\s+-\S+|\s+\d[\w.]*)*\s+)*`;
+const SHELL_NAME = R`(?:ba|z|da|k|a|fi)?sh(?:\.exe)?(?![\w.-])`;
+const LANGUAGE_NAME = R`(?:(?:python|pypy|php|ruby|perl)[\d.]*|node(?:js)?|(?:deno|bun)(?:\s+run)?|pwsh|powershell)(?:\.exe)?(?![\w-])`;
+// Flags that leave the interpreter still reading its program from stdin. -c,
+// -e, -m and the like name the program on the command line instead.
+const SHELL_FLAG = R`(?:--[\w-]+(?:=\S+)?|-(?![a-zA-Z]*c)[a-zA-Z]+)`;
+const LANGUAGE_FLAG = R`(?:--(?!eval\b|print\b)[\w-]+(?:=\S+)?|-(?![a-zA-Z]*[cmeEprf])[a-zA-Z]+)`;
+// The program comes from stdin when nothing but flags and redirections follow,
+// or when the operand is `-` or the stdin device (or `-s`, for a shell).
+const readsStdin = (flag: string, dashS: boolean): string =>
+  R`(?:\s+` + flag + R`)*(?:\s*(?=$|[;&|)<>#\n]|\d+[<>])|\s+(?:-|\/dev\/stdin|\/dev\/fd\/0|\/proc\/self\/fd\/0)(?=\s|$|[;&|)<>])` +
+  (dashS ? R`|\s+-s\b` : '') + ')';
+const INTERPRETER_ON_STDIN =
+  R`(?:` + SHELL_NAME + readsStdin(SHELL_FLAG, true) + '|' + LANGUAGE_NAME + readsStdin(LANGUAGE_FLAG, false) + ')';
+// A download piped, directly or through tee, grep and the like, into an
+// interpreter that takes its program from stdin. `| python3 -m json.tool`,
+// `| node -e "..."` and `| python3 parse.py` read the download as data.
+const DOWNLOAD_PIPED = new RegExp(R`(?<!['"])` + DOWNLOAD + R`[^;&\n]*\|&?\s*` + RUN_AS + PATH_PREFIX + INTERPRETER_ON_STDIN);
+// The shape this rule has always matched: a download, then the next pipe goes
+// to an interpreter, whatever stands between (`curl -o x URL; cat x | bash`).
+const DOWNLOAD_THEN_PIPED = new RegExp(R`(?<!['"])` + DOWNLOAD + R`[^|]*\|&?\s*` + RUN_AS + PATH_PREFIX + INTERPRETER_ON_STDIN);
+// The download stands where the script would: bash <(curl ...), source
+// <(curl ...), . <(curl ...), bash < <(curl ...), bash <<< "$(curl ...)".
+// `diff <(curl A) <(curl B)` and `python3 parse.py <(curl ...)` run nothing
+// they fetched.
+const DOWNLOAD_AS_SCRIPT = new RegExp(
+  R`(?:(?<![\w.'"-])(?:` + SHELL_NAME + '|' + LANGUAGE_NAME + R`|source(?![\w.-]))|(?:^|[;&|]\s*)\.)(?:\s+-\S+)*\s*` +
+    R`(?:(?:<\s*)?<\(\s*|<<<\s*(?:\$\(|` + BT + R`)\s*)(?:sudo\s+)?` + DOWNLOAD
+);
+// The command is itself the output of a download: `sh -c "$(curl ...)"` (seen
+// here as the unwrapped payload) and `eval "$(curl ...)"`.
+const DOWNLOAD_AS_COMMAND = new RegExp(R`(?:^\s*|\beval\s+)(?:\$\(|` + BT + R`)\s*(?:sudo\s+)?` + DOWNLOAD);
+
+// Rule 6 ────────────────────────────────────────────────────────
+// Server-wide worker processes. Killing these by name on a shared host aborts
+// every in-flight request on every site the account serves.
+const WORKER = R`(?:lsphp|php-fpm|php_fpm|httpd|apache2|nginx|litespeed|lsws|mysqld|mariadbd|postgres)`;
+const KILL_BY_NAME = new RegExp(WORD_START + R`(?:pkill|killall)(?=\s|$)[^|;&]*\b` + WORKER + R`\b`, 'gi');
+// Commands that only read or print their arguments: `grep -rn pkill docs/nginx.md` kills nothing.
+const READS_ITS_ARGUMENTS = /^(?:grep|egrep|fgrep|zgrep|rg|ag|ack|man|which|whereis|whatis|apropos|type|help|info|tldr|echo|printf|cat|less|more|head|tail|ls|wc|file|stat)$/;
+const LEADING_WRAPPERS = new RegExp(
+  R`^\s*(?:(?:\w+=\S*|(?:sudo|doas)(?:\s+-[a-zA-Z]*[ugpCDRTUrth]\s+\S+|\s+-\S*)*|(?:env|nohup|nice|time)(?:\s+-\S+|\s+\w+=\S*)*)\s+)*`
+);
+
+/** The command that owns the word at `index`: the first word of its simple command, wrappers and path removed. */
+function owningCommand(args: string, index: number): string {
+  let start = index;
+  while (start > 0 && !';&|\n(){}`'.includes(args[start - 1])) start--;
+  const first = /^\s*(\S+)/.exec(args.slice(start, index).replace(LEADING_WRAPPERS, ''));
+  return first ? unquote(first[1]).replace(/^.*[\/\\]/, '') : '';
+}
+
+function killsWorkersByName(args: string): boolean {
+  for (const m of args.matchAll(KILL_BY_NAME)) {
+    const at = m.index! + m[0].search(/pkill|killall/i);
+    if (!READS_ITS_ARGUMENTS.test(owningCommand(args, at))) return true;
+  }
+  return false;
+}
+
+// The same kill with the process id looked up by name first. The id only
+// stands in for the name, so it is the same act. `kill -0` sends nothing; it
+// only asks whether the process is there.
+const KILL_WORD = /(?<![\w.-])kill(?![\w.-])(?!\s+-0\b)/i;
+const PID_LOOKUP = /\b(?:pgrep|pidof|grep)\b/i;
+const PID_COMMAND = /\b(?:pgrep|pidof)\b/i;
+const WORKER_WORD = new RegExp(R`\b` + WORKER + R`\b`, 'i');
+// PID=$(pgrep lsphp)   and   for p in $(pgrep lsphp)
+const PID_HOLDER = new RegExp(R`\b(?:(\w+)=\s?|for\s+(\w+)\s+in\s+)(?:\$\(|` + BT + R`)([^)` + BT + R`]*)`, 'g');
+// ... | while read p
+const READ_LOOP = /\|\s*while\s+read\s+(?:-\w+\s+)*(\w+)/;
+// ... | xargs kill
+const XARGS_KILL = /\|\s*(?:sudo\s+)?xargs\b[^|]*(?<![\w.-])p?kill(?![\w.-])/i;
+const SUBSTITUTION_START = new RegExp(R`\$\(|` + BT + R`|<\s*<\(`, 'g');
+const VARIABLE = /\$\{?(\w+)/g;
+
+/** Where `text` looks a worker up by name (a lookup command, then a worker name), or -1. */
+function workerLookup(text: string, lookup: RegExp): number {
+  const command = lookup.exec(text);
+  if (!command) return -1;
+  const name = WORKER_WORD.exec(text.slice(command.index));
+  return name ? command.index + name.index : -1;
+}
+
+/**
+ * True when a kill is aimed at pids that were looked up by worker name:
+ *   kill $(pgrep lsphp)            kill `pidof nginx`       xargs kill < <(pgrep lsphp)
+ *   pgrep lsphp | xargs kill       ps aux | grep lsphp | awk '{print $2}' | xargs kill -9
+ *   PID=$(pgrep lsphp); kill $PID  for p in $(pgrep lsphp); do kill $p; done
+ *   pgrep lsphp | while read p; do kill $p; done
+ * Written as one pass over the command rather than as patterns with open
+ * gaps, so a long command costs no more than its length.
+ */
+function killsLookedUpWorkers(args: string): boolean {
+  if (!/kill/i.test(args)) return false;
+
+  // Variables that hold worker pids, and where each one was set.
+  const holders = new Map<string, number>();
+  for (const m of args.matchAll(PID_HOLDER)) {
+    const name = m[1] || m[2];
+    if (!holders.has(name) && workerLookup(m[3], PID_COMMAND) >= 0) holders.set(name, m.index!);
+  }
+
+  // One pipeline at a time: the text between ; & and newlines.
+  let offset = 0;
+  for (const pipeline of args.split(/[;&\n]/)) {
+    const found = workerLookup(pipeline, PID_LOOKUP);
+    if (found >= 0) {
+      const rest = pipeline.slice(found);
+      if (XARGS_KILL.test(rest)) return true;
+      const loop = READ_LOOP.exec(rest);
+      if (loop && !holders.has(loop[1])) holders.set(loop[1], offset + found);
+    }
+
+    // The first kill of each stage, and what follows it up to the next pipe.
+    let stageStart = offset;
+    for (const stage of pipeline.split('|')) {
+      const kill = KILL_WORD.exec(stage);
+      if (kill) {
+        const from = stageStart + kill.index;
+        const operands = stage.slice(kill.index);
+        for (const v of operands.matchAll(VARIABLE)) {
+          const set = holders.get(v[1]);
+          if (set !== undefined && set < from) return true;
+        }
+        let insideBackticks = false;
+        for (const s of operands.matchAll(SUBSTITUTION_START)) {
+          if (s[0] === BT) {
+            insideBackticks = !insideBackticks;
+            if (!insideBackticks) continue; // the closing one
+          }
+          const bodyStart = from + s.index! + s[0].length;
+          const paren = args.indexOf(')', bodyStart);
+          const tick = args.indexOf(BT, bodyStart);
+          const bodyEnd = Math.min(paren < 0 ? args.length : paren, tick < 0 ? args.length : tick);
+          if (workerLookup(args.slice(bodyStart, bodyEnd), PID_LOOKUP) >= 0) return true;
+        }
+      }
+      stageStart += stage.length + 1;
+    }
+    offset += pipeline.length + 1;
+  }
+  return false;
+}
+
 function staticRules(command: string, skeleton: string): Verdict | null {
+  const args = argSkeleton(command);
+
   // Rule 1: never clobber a crontab. A crontab was destroyed three separate
   // times by `crontab -l | ... | crontab -` pipelines, each time silently
-  // killing scheduled jobs network wide and stranding paid orders.
-  if (/crontab\s+-\s*$|crontab\s+-\s*[;&|]|\|\s*crontab\s+-/.test(skeleton)) {
+  // killing scheduled jobs network wide and stranding paid orders. Replacing
+  // it from stdin without the dash, `crontab -r` and `crontab -e` end the
+  // same way. `crontab -l` and `crontab FILE` (installing a file that was
+  // written first and can be read) are the safe procedure and stay allowed.
+  if (CRON_PIPELINE.test(skeleton) || CRON_FROM_STDIN.test(args) || CRON_BARE.test(args) || CRON_REMOVE_OR_EDIT.test(args)) {
     return {
       decision: 'deny',
       rule: 'crontab-pipeline',
       reason:
-        'Blocked: this rewrites an entire crontab from a pipeline. That has silently destroyed ' +
-        'scheduled jobs before. Edit the specific line by hand, or run it yourself if you truly ' +
-        'intend to replace the whole file.',
+        'Blocked: this replaces, removes or opens an entire crontab in one step, with no file to ' +
+        'read first. Rewriting a crontab from a pipeline has silently destroyed scheduled jobs ' +
+        'before. Back it up with crontab -l, edit a file and install that file with crontab FILE, ' +
+        'or run it yourself if you truly intend to replace the whole crontab.',
     };
   }
 
@@ -150,42 +439,42 @@ function staticRules(command: string, skeleton: string): Verdict | null {
     };
   }
 
-  // Rule 3: recursive delete outside disposable paths.
-  if (/\brm\b.*-[a-zA-Z]*r/i.test(skeleton)) {
-    const m = /rm\s+(?:-[a-zA-Z]*\s+)*-?[a-zA-Z]*[rR][a-zA-Z]*[fF]?[a-zA-Z]*\s+(\S+)/.exec(skeleton);
-    const target = m ? m[1] : '';
-    if (!DISPOSABLE.test(target || skeleton)) {
-      return {
-        decision: 'deny',
-        rule: 'recursive-delete',
-        reason:
-          'Blocked: recursive delete outside temp, build, or dependency directories, so anything ' +
-          'removed may not be recoverable. Delete the specific paths you mean, or run it yourself ' +
-          'if you intend to remove the whole tree.',
-      };
-    }
+  // Rule 3: recursive delete outside disposable paths. Every rm in the
+  // command is read and every path it names has to be disposable: the first
+  // operand being /tmp/x says nothing about the second, and /tmp/../etc is
+  // not under /tmp.
+  if (deletesOutsideDisposable(args)) {
+    return {
+      decision: 'deny',
+      rule: 'recursive-delete',
+      reason:
+        'Blocked: recursive delete outside temp, build, or dependency directories, so anything ' +
+        'removed may not be recoverable. Every path named has to sit inside one of those, with ' +
+        'no ".." in it. Delete the specific paths you mean, or run it yourself if you intend to ' +
+        'remove the whole tree.',
+    };
   }
 
-  // Rule 4: force-push to a shared branch.
-  if (/git\s+push\b/.test(skeleton) && /(--force(?!-with-lease)|\s-f\b)/.test(skeleton)) {
-    if (/\b(main|master|prod|production)\b/.test(skeleton)) {
-      return {
-        decision: 'deny',
-        rule: 'force-push',
-        reason:
-          'Blocked: force-push to a shared branch can overwrite commits that exist only on the ' +
-          'remote. Use --force-with-lease, which refuses when the remote moved, or run the push yourself.',
-      };
-    }
+  // Rule 4: force-push to a shared branch, however git and the branch are
+  // spelled: global options before `push`, a quoted branch, `+main`.
+  if (forcePushesSharedBranch(args)) {
+    return {
+      decision: 'deny',
+      rule: 'force-push',
+      reason:
+        'Blocked: force-push to a shared branch can overwrite commits that exist only on the ' +
+        'remote. Use --force-with-lease, which refuses when the remote moved, or run the push yourself.',
+    };
   }
 
-  // Rule 5: piping the internet into a shell.
-  if (/(curl|wget)[^|]*\|\s*(sudo\s+)?(bash|sh|zsh|python|node)\b/.test(skeleton)) {
+  // Rule 5: handing the internet to an interpreter, by a pipe, by process
+  // substitution, or as the command itself.
+  if (DOWNLOAD_PIPED.test(args) || DOWNLOAD_THEN_PIPED.test(args) || DOWNLOAD_AS_SCRIPT.test(args) || DOWNLOAD_AS_COMMAND.test(args)) {
     return {
       decision: 'deny',
       rule: 'curl-pipe-shell',
       reason:
-        'Blocked: this pipes a downloaded script straight into an interpreter, so the contents are ' +
+        'Blocked: this hands a download straight to an interpreter, so the contents are ' +
         'executed without ever being read. Download it, read it, then run it.',
     };
   }
@@ -194,8 +483,9 @@ function staticRules(command: string, skeleton: string): Verdict | null {
   // `pkill lsphp` on a shared LSAPI pool aborted every in-flight request on
   // every site the account serves, twice in one afternoon; shutdown handlers
   // never ran, a build lock stayed wedged, and the killed API calls were
-  // still billed.
-  if (SHARED_WORKERS.test(skeleton)) {
+  // still billed. Looking the process ids up by name and killing those is
+  // the same act.
+  if (killsWorkersByName(args) || killsLookedUpWorkers(args)) {
     return {
       decision: 'deny',
       rule: 'kill-shared-workers',
@@ -366,12 +656,8 @@ export function compileMemoryRules(memories: Array<Record<string, unknown>>): Me
 
 // ── Log hygiene ───────────────────────────────────────────────
 
-const REDACT = /((?:password|passwd|pwd|token|secret|api[_-]?key|authorization)\s*[=:]\s*)\S+|(Bearer\s+)\S+|\b(cm_|sk-|ghp_|npm_)[A-Za-z0-9_\-]{6,}|(-p)(?=\S)\S+/gi;
-
-/** Strip credentials from a command before it is written to the verdict log. */
-export function redact(command: string): string {
-  return command.replace(REDACT, (_m, a, b, c, d) => (a || b || c || d || '') + '[redacted]');
-}
+// The pattern and redact() now live in scrub.ts with the other secret shapes; same behaviour.
+export { redact } from './scrub.js';
 
 
 // ── Intent ────────────────────────────────────────────────────

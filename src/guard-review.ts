@@ -17,20 +17,14 @@ import { basename, dirname, extname, isAbsolute, join, relative, sep } from 'pat
 import { FLAG_DIR } from './config.js';
 import { recentWriteIds } from './recent-writes.js';
 import { formatIntentNotes, type IntentCheckResult, type IntentLogEntry } from './guard.js';
+import { MARKER_LABELS, SECRET_PATTERNS, markerKind, scrub, scrubClip } from './scrub.js';
 
 const GIT_TIMEOUT = 8000;
 const MAX_DIFF_BYTES = 400_000;
 
-// Anything that looks like a live credential landing in tracked source.
-const SECRET_PATTERNS: Array<[RegExp, string]> = [
-  [/sk-ant-[A-Za-z0-9_\-]{20,}/, 'an Anthropic API key'],
-  [/\bSG\.[A-Za-z0-9_\-]{20,}/, 'a SendGrid API key'],
-  [/\bghp_[A-Za-z0-9]{30,}/, 'a GitHub token'],
-  [/\bAKIA[0-9A-Z]{16}\b/, 'an AWS access key id'],
-  [/\bcm_[a-f0-9]{32,}/, 'a CogmemAi API key'],
-  [/-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----/, 'a private key'],
-  [/\b0x[a-fA-F0-9]{64}\b/, 'what looks like a raw private key'],
-];
+// SECRET_PATTERNS (anything that looks like a live credential landing in
+// tracked source) now lives in scrub.ts with the other secret shapes.
+export { SECRET_PATTERNS };
 
 const VERSION_PATTERNS = [
   /["']version["']\s*:\s*["'](\d+\.\d+\.\d+)["']/, // json
@@ -90,15 +84,23 @@ function addedLines(root: string): string[] {
   return lines;
 }
 
-function checkSecrets(lines: string[]): string[] {
+function checkSecrets(lines: string[], readMarkers = false): string[] {
   const hits: string[] = [];
   for (const ln of lines) {
+    let found = false;
     for (const [pat, what] of SECRET_PATTERNS) {
       if (pat.test(ln)) {
         if (!hits.includes(what)) hits.push(what);
+        found = true;
         break;
       }
     }
+    if (found || !readMarkers) continue;
+    // The events log is scrubbed before it is written, so in a folder with
+    // no repository the key itself is gone and its marker is what says a
+    // key was pasted.
+    const what = MARKER_LABELS[markerKind(ln)];
+    if (what && !hits.includes(what)) hits.push(what);
   }
   return hits.slice(0, 3).map((h) => `Possible secret added to tracked source: ${h}.`);
 }
@@ -196,7 +198,9 @@ const UNTRACKED_RECENT_MS = 6 * 3600_000;
 /**
  * What changed this turn, with enough context for a reader to follow: the
  * unstaged and staged diffs plus the head of every new code file, capped so
- * a sweeping refactor still fits one request and one hook budget.
+ * a sweeping refactor still fits one request and one hook budget. Secrets
+ * are replaced before the cut (reported privately 2026-12-02): a line that
+ * held one is still sent, with a marker where the value was.
  */
 function turnDiff(root: string): string {
   const parts: string[] = [];
@@ -216,8 +220,7 @@ function turnDiff(root: string): string {
       /* unreadable */
     }
   }
-  const all = parts.join('\n');
-  return all.length > INTENT_DIFF_MAX_CHARS ? all.slice(0, INTENT_DIFF_MAX_CHARS) + '\n[diff truncated]' : all;
+  return scrubClip(parts.join('\n'), INTENT_DIFF_MAX_CHARS, '\n[diff truncated]');
 }
 
 export const INTENT_LOG_PATH = join(FLAG_DIR, 'intent-log.jsonl');
@@ -262,7 +265,7 @@ export function readIntentLog(): IntentLogEntry[] {
  */
 async function intentReview(root: string, files: string[], opt: ReviewOptions, preparedDiff?: string): Promise<string[]> {
   if (!opt.intent || !opt.apiKey || !opt.projectId) return [];
-  const diff = preparedDiff !== undefined ? preparedDiff : turnDiff(root);
+  const diff = preparedDiff !== undefined ? scrub(preparedDiff) : turnDiff(root);
   if (diff.trim().length < 10) return [];
   const commit = preparedDiff !== undefined ? '' : git(['rev-parse', '--short', 'HEAD'], root).trim();
   const controller = new AbortController();
@@ -366,7 +369,7 @@ async function memoryLandmines(root: string, files: string[], opt: ReviewOptions
     const res = await fetch(`${opt.apiBase}/cogmemai/smart-recall`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${opt.apiKey}`, 'User-Agent': opt.userAgent },
-      body: JSON.stringify({ message, project_id: project, limit: 4 }),
+      body: JSON.stringify({ message: scrub(message), project_id: project, limit: 4 }),
       signal: controller.signal,
     });
     if (!res.ok) return [];
@@ -516,8 +519,7 @@ export function editEventsToDiff(events: EditEvent[], cwd: string): { diff: stri
       parts.push(`diff --git a/${path} b/${path}\n--- a/${path}\n+++ b/${path}\n@@ edit @@\n` + e.oldText.split('\n').map((l) => '-' + l).join('\n') + '\n' + newLines.map((l) => '+' + l).join('\n'));
     }
   }
-  const all = parts.join('\n');
-  return { diff: all.length > INTENT_DIFF_MAX_CHARS ? all.slice(0, INTENT_DIFF_MAX_CHARS) + '\n[diff truncated]' : all, files, added };
+  return { diff: scrubClip(parts.join('\n'), INTENT_DIFF_MAX_CHARS, '\n[diff truncated]'), files, added };
 }
 
 /** The folder a touched file belongs to: the first folder under the cwd, else the file's own folder. */
@@ -545,7 +547,7 @@ export async function reviewFromEvents(cwd: string, opt: ReviewOptions & { lastF
   if (opt.onFingerprint) opt.onFingerprint('events:' + size);
   const { diff, files, added } = editEventsToDiff(events, cwd);
   const notes: string[] = [];
-  notes.push(...checkSecrets(added));
+  notes.push(...checkSecrets(added, true));
   const jobs: Array<Promise<string[]>> = [memoryLandmines(cwd, files, opt), intentReview(cwd, files, opt, diff)];
   // Sub-folder projects with their own intent get their own review.
   if (opt.intentForDir) {

@@ -18,6 +18,18 @@ Every rogue-Ai story is the same story: an Ai acted, and nothing stood between t
 
 ## What's New in v3
 
+### Security Release: A Wider Guard, Scrubbed Uploads, a Text-Free Local Index (v3.34.0)
+
+Upgrade if you run local or hybrid mode with the Claude Code hooks installed: the first fix below is a data-loss bug.
+
+- **The stale-file sweep could delete your key and database.** The precompact hook removed every file in `~/.cogmemai` older than a day except the error log. That folder also holds `encryption.key` and `local.db`. It now removes only its own per-session files.
+- **Guard.** The built-in rules catch the spellings they missed: `crontab -r`, a recursive delete that leaves a temp folder through `..`, `git -c ... push --force`, a download piped into `python3` or `/bin/bash`, and `kill $(pgrep ...)` on a shared worker. They also stop blocking safe commands such as `curl ... | python3 -m json.tool`.
+- **Uploads are scrubbed.** Before the hooks send or log anything, API keys, tokens, passwords and private keys are replaced with a marker. Two new switches, `COGMEMAI_CAPTURE=off` and `COGMEMAI_INTENT_REVIEW=off`, turn the uploads off, and in local mode the hooks send nothing. See [Privacy & Security](#privacy--security).
+- **Local search index.** In local and hybrid mode the search index kept a readable copy of every memory beside the encrypted one. It now records only which words occur in which memory. Existing databases are converted and cleaned the first time 3.34.0 opens them. A passphrase now gets a per-install salt, stored in `encryption.salt` beside the database: back it up with the database.
+- **Dependencies.** The MCP SDK and the request parser behind remote mode are updated.
+
+The guard, upload and index findings were reported privately.
+
 ### Smart Memory: Scope, Guard, Review and Self-Tuning, Said Up Front (v3.33.3)
 
 No code change. CogmemAi stopped being only a memory several releases ago, and the package now says so in its first lines. Four things sit on top of the memory. **Scope**: a plain-English [intent](#intent) document per project that says what the work is for, what must always hold and what is out of bounds. **Guard**: the rules you saved are enforced before an action happens ([Guard](#guard), [Rule Packs](#rule-packs)). **Review**: finished work is checked against that intent. **Self-tuning**: recall adapts to what actually helps, verified facts outrank unverified ones, a correction retires the memory it replaces, and details you never use fade on their own.
@@ -79,7 +91,7 @@ The judged check runs on the paid tiers; the free tier still gets the enforced i
 
 Memory that only advises is memory your Ai can ignore under pressure. v3.24.0 adds a guard that turns what your project remembers into enforcement.
 
-A PreToolUse hook judges every shell command before it runs. Six built-in rules cover the operations with no good unattended use: rewriting a whole crontab from a pipeline, destructive SQL against a live database, recursive deletes outside temp and build paths, force-pushing to a shared branch, piping a download into a shell, and killing shared server workers by name. The same rules are applied to what a command carries inside `ssh host "..."`, `bash -c "..."`, and a heredoc fed to a shell, because that payload runs on the far side exactly as written.
+A PreToolUse hook judges every shell command before it runs. Six built-in rules cover the operations with no good unattended use: rewriting or removing a whole crontab, destructive SQL against a live database, recursive deletes outside temp and build paths, force-pushing to a shared branch, piping a download into a shell, and killing shared server workers by name. The same rules are applied to what a command carries inside `ssh host "..."`, `bash -c "..."`, and a heredoc fed to a shell, because that payload runs on the far side exactly as written.
 
 Then the part only a memory layer can do. Rule memories you save with `save_rule` become enforceable patterns. Write `NEVER run \`pkill -u www lsphp\`` in a rule and the next session denies that command, over ssh too, with the rule's own words as the reason. No code to edit. Add a `GUARD: <regex>` line to a rule for an exact pattern, or `GUARD: off` to keep a rule advisory.
 
@@ -122,7 +134,7 @@ CogmemAi now supports **Streamable HTTP transport**, connect from any MCP client
 
 ### Quantum-Safe Encryption (v3.7)
 
-CogmemAi is the **first quantum-safe Ai memory system.** All memories are encrypted at rest with quantum-resistant encryption, both in cloud mode and local mode. Your data is protected against today's threats and tomorrow's quantum computers. Encryption is automatic, zero-config, and enabled by default. No setup required.
+CogmemAi is the **first quantum-safe Ai memory system.** The content of every memory is encrypted at rest with quantum-resistant encryption, both in cloud mode and local mode. In local and hybrid mode a memory's subject, category and tags are stored unencrypted so they can be listed and filtered, and the local search index records which words occur in which memory (never the text or the order of the words). Your data is protected against today's threats and tomorrow's quantum computers. Encryption is automatic, zero-config, and enabled by default. No setup required.
 
 ### Choose Your Storage Mode (v3.6)
 
@@ -207,7 +219,7 @@ npx cogmemai-mcp setup
 
 The setup wizard walks you through three choices: **Cloud** (recommended, full Ai intelligence), **Local** (data stays on your machine), or **Hybrid** (both). Pick your mode, enter your API key if needed, and you're ready in under 60 seconds.
 
-Don't have an API key yet? Get one free at [hifriendbot.com/developer](https://hifriendbot.com/developer/). Every mode needs a free key, including Local mode, where it works like a license key and your data never leaves your machine.
+Don't have an API key yet? Get one free at [hifriendbot.com/developer](https://hifriendbot.com/developer/). Every mode needs a free key, including Local mode, where it works like a license key: your memories stay in a database on your machine and the Claude Code hooks send nothing to CogmemAi. Commands you run yourself that need the server (`migrate`, `voice`, `rules install`, `guard sync`) still contact it.
 
 ## The Problem
 
@@ -286,7 +298,7 @@ CogmemAi Guard is two Claude Code hooks, installed by `setup` (or by `guard inst
 
 | Built-in rule | Why it exists |
 |---|---|
-| Rewriting a whole crontab from a pipeline | silently destroys scheduled jobs |
+| Rewriting or removing a whole crontab (a pipeline into `crontab -`, `crontab -r`) | silently destroys scheduled jobs |
 | `DELETE`, `DROP`, `TRUNCATE`, `UPDATE` sent to a live database client | a scoped `DELETE` is not proof of safety |
 | Recursive delete outside temp, build, and dependency paths | unrecoverable by definition |
 | Force-push to main, master, or prod | overwrites commits that exist only on the remote |
@@ -605,8 +617,8 @@ Current plans and limits: [hifriendbot.com/pricing](https://hifriendbot.com/pric
 
 ## Privacy & Security
 
-- **🛡️ Quantum-safe encryption at rest.** All memories are encrypted with quantum-resistant cryptography, in cloud mode and local mode. Protected against both current threats and future quantum computers.
-- **No source code leaves your machine.** We store extracted facts (short sentences), never raw code.
+- **🛡️ Quantum-safe encryption at rest.** Memory content is encrypted with quantum-resistant cryptography, in cloud mode and local mode. Protected against both current threats and future quantum computers. In local mode the subject, category and tags are not encrypted, and the search index shows which words occur in each memory.
+- **What leaves your machine is limited and scrubbed.** In cloud and hybrid mode the Claude Code hooks send short excerpts of each session so memories build themselves: your prompts, the commands and edits your Ai makes (each field cut to 500 characters), a session summary, and, for a project with an intent document, the diff of the turn for the intent review. Whole files and whole repositories are never uploaded. Before anything is sent or written to the local events log, secrets are replaced with a marker such as `[redacted:password]`: API keys, tokens, passwords, private keys, and credentials inside URLs and commands. A secret with no recognisable shape can still get through, so keep real credentials out of prompts. To send none of it, set `COGMEMAI_CAPTURE=off` and `COGMEMAI_INTENT_REVIEW=off`, or use local mode.
 - **API keys cryptographically hashed** (irreversible) server-side.
 - **All traffic over HTTPS.**
 - **No model training** on your data. Ever.
@@ -619,12 +631,16 @@ Read our full [privacy policy](https://hifriendbot.com/privacy-policy/).
 
 | Variable | Required | Description |
 |----------|----------|-------------|
-| `COGMEMAI_API_KEY` | Yes | Your API key (starts with `cm_`). Required in every mode; in local mode it acts as a license key and your data stays on your machine. |
+| `COGMEMAI_API_KEY` | Yes | Your API key (starts with `cm_`). Required in every mode. In local mode it acts as a license key: memories stay on your machine and the hooks send nothing. |
 | `COGMEMAI_MODE` | No | Storage mode: `cloud` (default), `local` (data stays on your machine), or `hybrid` |
 | `COGMEMAI_LOCAL_DB` | No | Path to local database (default: `~/.cogmemai/local.db`). Used in local and hybrid modes. |
 | `COGMEMAI_API_URL` | No | Custom API URL (default: hifriendbot.com) |
-| `COGMEMAI_ENCRYPTION_KEY` | No | Custom encryption passphrase for local mode. If not set, a key is auto-generated. |
+| `COGMEMAI_ENCRYPTION_KEY` | No | Custom encryption passphrase for local mode. If not set, a key is auto-generated. A per-install salt is kept beside the database in `encryption.salt`; back it up with the database, because the passphrase alone cannot decrypt without it. |
+| `COGMEMAI_CAPTURE` | No | Set to `off` to stop the hooks recording and uploading session text: no events log, no events upload, no auto-extract, no session summary. Memories you save yourself still work. Accepts `off`, `0`, `false`, `no`. |
+| `COGMEMAI_INTENT_REVIEW` | No | Set to `off` to stop the end-of-turn review sending the diff of the turn. The local checks still run. Accepts `off`, `0`, `false`, `no`. |
 | `COGMEMAI_LOCAL_ENCRYPTION` | No | Set to `off` to disable local encryption (not recommended). |
+
+**Where the hooks read them.** The hooks run outside the MCP server, so `COGMEMAI_CAPTURE`, `COGMEMAI_INTENT_REVIEW` and `COGMEMAI_MODE` are read from two places: the environment Claude Code runs in, and the `env` block of the cogmemai server in `~/.claude.json`. Either place is enough. A server configured only in a project `.mcp.json` is not seen by the hooks; set the variable in your shell in that case.
 
 ## Support
 

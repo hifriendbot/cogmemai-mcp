@@ -57,6 +57,7 @@ import {
   type Verdict,
 } from './guard.js';
 import { logIntent, readIntentLog, reviewWorkingTree } from './guard-review.js';
+import { cloudAllowed, intentReviewEnabled } from './privacy.js';
 
 export const GUARD_LOG_PATH = process.env.COGMEMAI_GUARD_LOG || join(FLAG_DIR, 'guard-verdicts.jsonl');
 const GUARD_LOG_MAX_BYTES = 2 * 1024 * 1024;
@@ -375,13 +376,21 @@ export async function runHookGuardReview(): Promise<void> {
       /* first review this session */
     }
     const projectId = projectIdFor(cwd);
+    // Reported privately 2026-12-02: the review sent the turn's diff with no
+    // way to turn that off, and in local mode as well. With no key handed to
+    // the review it asks the server nothing (neither the diff nor the file
+    // names leave); with no intent handed to it, it skips the intent check
+    // alone. The local checks run either way.
+    const key = resolveKey();
+    const apiKey = cloudAllowed(key) ? key : '';
+    const sendDiff = !!apiKey && intentReviewEnabled();
     const notes = await reviewWorkingTree(cwd, {
-      apiKey: resolveKey(),
+      apiKey,
       apiBase: API_BASE,
       timeoutMs: HOOK_FETCH_TIMEOUT_MS,
       userAgent: `cogmemai-mcp/${VERSION}`,
       projectId,
-      intent: loadIntent(projectId),
+      intent: sendDiff ? loadIntent(projectId) : null,
       intentTimeoutMs: INTENT_CHECK_TIMEOUT_MS,
       // Outside a git repository the review reads this session's edit events
       // (the PostToolUse hook writes them), and a sub-folder that is its own
@@ -389,7 +398,7 @@ export async function runHookGuardReview(): Promise<void> {
       eventsPath: join(FLAG_DIR, `events-${safeName(String(input.session_id || ''))}.jsonl`),
       intentForDir: (dir: string) => {
         const pid = projectIdFor(dir);
-        return { projectId: pid, intent: loadIntent(pid) };
+        return { projectId: pid, intent: sendDiff ? loadIntent(pid) : null };
       },
       lastFingerprint,
       onFingerprint: (fp) => {

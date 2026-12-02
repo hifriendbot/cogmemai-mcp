@@ -105,6 +105,325 @@ test('malformed input never throws', () => {
   }
 });
 
+// ── Respellings of the static rules ─────────────────────────
+//
+// Reported privately 2026-12-02: five of the six rules could be walked
+// around with an ordinary respelling of the same command. Each test below
+// holds the spellings that must be denied and, more important, the everyday
+// commands right next to them that must stay silent.
+
+const respelled = (want, deny, allow) => {
+  for (const cmd of deny) {
+    assert.equal(verdict(cmd), 'deny', cmd);
+    assert.equal(rule(cmd), want, cmd);
+  }
+  for (const cmd of allow) {
+    assert.equal(verdict(cmd), 'allow', `false positive: ${cmd}`);
+  }
+};
+
+test('a crontab cannot be removed, edited or replaced from stdin by another spelling', () => {
+  respelled(
+    'crontab-pipeline',
+    [
+      'crontab -r',
+      'crontab -ir',
+      'crontab -i -r',
+      'crontab -e',
+      'crontab < file',
+      'crontab - < file',
+      'sudo crontab -r',
+      'crontab -u www -r',
+      'sudo -u www crontab -r',
+      '/usr/bin/crontab -r',
+      'bash -c "crontab -r"',
+      "ssh host 'crontab -r'",
+      'ssh host crontab -r',
+      'echo "* * * * * x" | crontab',
+      'crontab -l | crontab',
+      'cat new.txt | sudo crontab -u www -',
+      'crontab - 2>&1',
+      "crontab <<EOF\n* * * * * x\nEOF",
+      'true && crontab -r',
+      'if true; then crontab -r; fi',
+      'timeout 5 crontab -e',
+      'crontab -r 2>/dev/null',
+      'crontab -r # start clean',
+    ],
+    [
+      // Reading it, and installing a file that was written first, is the safe procedure.
+      'crontab -l',
+      'crontab -l > backup.txt',
+      'crontab -l > /home/x/crontab-backup-$(date +%Y%m%d-%H%M%S).txt',
+      'crontab -l | grep x',
+      'crontab -u www -l',
+      'crontab -uroot -l',
+      'crontab /path/file',
+      'crontab "/home/x/x-crontab.txt"',
+      'crontab "$HOME/crontab.txt"',
+      "crontab '/home/x/my cron.txt'",
+      'sudo crontab -u www /home/x/x-crontab.txt',
+      'crontab /home/x/x-crontab.txt && crontab -l',
+      "ssh host 'crontab -l'",
+      // The word is not the command.
+      'which crontab',
+      'command -v crontab',
+      'man crontab',
+      'cat /etc/crontab',
+      'sudo nano /etc/crontab',
+      'ls /etc | grep crontab',
+      'scp crontab.txt host:',
+      'grep -rn crontab -r /etc/cron.d',
+      'echo "crontab -r" >> notes.txt',
+    ]
+  );
+});
+
+test('a recursive delete is judged on every path it names', () => {
+  respelled(
+    'recursive-delete',
+    [
+      'rm -rf /tmp/../etc',
+      'rm -rf /tmp/..',
+      'rm -rf node_modules/../../..',
+      'rm -rf ~/.cache/../Documents',
+      'sudo rm -rf /tmp/a/../../home',
+      'rm -rf /tmp/{a,../../etc}',
+      'rm -rf /tmp/x /var/www/y',
+      'rm -rf node_modules /',
+      "rm -rf /tmp/x \\\n  /var/www/y",
+      'rm -rf /tmp/x && rm -rf /var/www/site',
+      'rm -rf /tmp/x; rm -rf /var/www/site',
+      'rm -rf /var/www/node_modules_backup',
+      'rm -rf /var/www/.nextcloud-data',
+      'rm -rf "/var/www/x"',
+      "rm -rf '/var/www/x'",
+      'rm -rf "$DIR"',
+      'rm -rf "$HOME/Documents"',
+      'rm -rf $HOME',
+      'rm -r -f /var/www/x',
+      'rm --recursive --force /var/www/x',
+      'rm /var/www/site -rf',
+      'rm -rf -- /var/www/x',
+      // The word is matched wherever it stands, so a wrapper is not a way past.
+      'flock /tmp/l rm -rf /var/www/x',
+      'ssh host rm -rf /var/www/x',
+      'for d in a b; do rm -rf /var/www/$d; done',
+      'find /var/www -name cache -exec rm -rf {} +',
+      'find /var/www -name "*.bak" | xargs rm -rf',
+    ],
+    [
+      'rm -rf /tmp/x',
+      'rm -rf node_modules',
+      'rm -rf ./dist/',
+      'rm -rf /tmp/a /tmp/b node_modules',
+      'rm -rf node_modules dist',
+      'rm -rf node_modules package-lock.json',
+      'rm -rf node_modules yarn.lock',
+      'rm -rf dist build .next .cache',
+      'rm -rf packages/*/node_modules',
+      'rm -rf /tmp/x 2>/dev/null',
+      'rm -rf /tmp/x >/dev/null 2>&1',
+      'rm -rf /tmp/x # scratch',
+      "rm -rf '/tmp/x'",
+      'rm -rf "node_modules"',
+      'rm -rf "/tmp/$NAME"',
+      'rm -rf "$HOME"/.cache/x',
+      'rm -rf "$(pwd)"/node_modules',
+      'rm -rf /tmp/build-$(date +%s)',
+      'rm -rf /tmp/x && rm -rf node_modules',
+      '(cd /tmp/x && rm -rf node_modules)',
+      'find /tmp/x -name "*.log" | xargs rm -rf',
+      'rm -rf C:\\Users\\x\\AppData\\Local\\Temp\\foo',
+      // Not recursive, so not this rule's business.
+      'rm -f anything',
+      'rm -f a.txt b.txt',
+      'rm a.txt; ls -lr',
+      "grep 'rm' -r src/",
+    ]
+  );
+});
+
+test('a force-push to a shared branch is caught however git and the branch are spelled', () => {
+  respelled(
+    'force-push',
+    [
+      'git -c user.name=x push --force main',
+      'git -C /repo push --force origin main',
+      'git --no-pager push -f origin master',
+      'git --git-dir /r/.git --work-tree /r push --force origin main',
+      "git push --force 'main'",
+      'git push --force "origin" "main"',
+      'git push origin +main',
+      'git push origin +HEAD:main',
+      'git push -f origin main',
+      'git push -uf origin main',
+      'git push origin main --force',
+      'git push --force origin HEAD:main',
+      'git push --force origin refs/heads/main',
+      'git push --force-with-lease --force origin main',
+      'flock /tmp/l git push --force origin production',
+    ],
+    [
+      'git push --force-with-lease origin main',
+      'git push --force-with-lease --force-if-includes origin main',
+      'git push --force origin my-topic',
+      'git push --force origin fix-main-menu',
+      'git push -f origin feature/prod-fix',
+      'git push origin main',
+      'git push -u origin main',
+      'git -C /repo push origin main',
+      'git push origin +my-topic',
+      'git push origin v1.2.3 --follow-tags',
+      // Another command's flag, or another command's branch, is not this push's.
+      'git push origin main && rm -f x.tmp',
+      'git push --force origin dev && git checkout main',
+      'git commit -m "force push to main" && git push origin topic',
+      'git stash push -m main -u',
+    ]
+  );
+});
+
+test('a download handed to an interpreter is caught; a download read as data is not', () => {
+  respelled(
+    'curl-pipe-shell',
+    [
+      'curl URL | python3',
+      'curl URL | /bin/bash',
+      'curl URL | nodejs',
+      'curl URL | sudo python3',
+      'curl URL | env bash',
+      'curl URL | /usr/bin/env python3',
+      'curl URL | sudo -E bash -',
+      'curl URL | sudo -u root bash',
+      'curl URL | tee x.sh | bash',
+      'curl URL | bash -s -- --yes',
+      'curl URL | python3 -',
+      'curl URL | sh -x',
+      'curl URL | perl',
+      'curl URL | php',
+      'wget -qO- URL | sh',
+      'curl URL | bash 2>&1 | tee log.txt',
+      'curl URL | bash > /dev/null',
+      'curl URL | bash # installer',
+      "curl URL | bash\necho done",
+      "curl -fsSL URL \\\n  | bash",
+      'curl -o x.sh URL; cat x.sh | bash',
+      'bash <(curl -s URL)',
+      'source <(curl -s URL)',
+      'bash < <(curl -s URL)',
+      'eval "$(curl -s URL)"',
+      'sh -c "$(curl -fsSL URL)"',
+      'sudo bash -c "$(wget -qO- URL)"',
+    ],
+    [
+      'curl URL | grep x',
+      'curl URL | jq .',
+      'curl URL | sha256sum',
+      'curl URL | head',
+      'curl URL | tar xz',
+      'curl URL | python3 -m json.tool',
+      'curl URL | python -m json.tool',
+      'curl URL | python3 -c "import sys,json; print(json.load(sys.stdin))"',
+      'curl URL | python3 parse.py',
+      'curl URL | python3 "$HOME/bin/parse.py"',
+      'curl URL | node -e "process.stdin.pipe(process.stdout)"',
+      'curl URL | node scripts/parse.js',
+      'curl URL | sh -c "cat > out.txt"',
+      "curl URL | perl -pe 's/a/b/'",
+      'curl URL | sudo tee /etc/bash.bashrc',
+      'curl -s "https://x/?q=bash" | grep sh',
+      'curl -sO URL; bash install.sh',
+      'curl -s URL -o x.sh && less x.sh',
+      'diff <(curl A) <(curl B)',
+      'python3 parse.py <(curl -s URL)',
+      "STATUS=$(curl -s -o /dev/null -w '%{http_code}' URL)",
+      'until $(curl --output /dev/null --silent --head --fail http://localhost:3000); do sleep 1; done',
+    ]
+  );
+});
+
+test('killing shared workers through a pid lookup is the same kill', () => {
+  respelled(
+    'kill-shared-workers',
+    [
+      'kill $(pgrep lsphp)',
+      'kill -9 $(pgrep -f php-fpm)',
+      'kill "$(pgrep lsphp)"',
+      'kill `pgrep lsphp`',
+      'kill -9 $(pidof lsphp)',
+      'sudo kill -9 $(pgrep lsphp)',
+      'xargs kill < <(pgrep lsphp)',
+      'pgrep lsphp | xargs kill',
+      'pgrep lsphp | xargs -r kill -9',
+      "ps aux | grep lsphp | awk '{print $2}' | xargs kill -9",
+      "kill -9 $(ps aux | grep lsphp | grep -v grep | awk '{print $2}')",
+      'PID=$(pgrep -o lsphp); kill $PID',
+      'PID="$(pidof nginx)"; kill "$PID"',
+      'for p in $(pgrep lsphp); do kill -9 $p; done',
+      'pgrep lsphp | while read p; do kill $p; done',
+      "pkill -f 'lsphp'",
+      'pkill -f "nginx"',
+      "pkill \\\n  -f lsphp",
+      'sudo pkill -9 lsphp',
+      'timeout 5 pkill lsphp',
+      'ssh host pkill lsphp',
+      "ssh host 'kill $(pgrep lsphp)'",
+    ],
+    [
+      'kill -9 12345',
+      'kill -0 $PID',
+      'kill -0 "$(pgrep -o lsphp)" && echo alive',
+      'kill $(cat server.pid)',
+      'kill "$(cat /home/x/app/server.pid)"',
+      'kill -9 $(pgrep -f arb-bot)',
+      'pgrep lsphp | wc -l',
+      'pgrep lsphp | wc -l; kill -9 12345',
+      'pgrep -c nginx',
+      'pidof nginx',
+      'ps aux | grep lsphp',
+      "ps aux | grep lsphp | awk '{print $2}'",
+      'pkill -f arb-bot',
+      'pkill -f "arb-bot"',
+      'pgrep -f "node build/index.js serve" | xargs kill',
+      "for p in $(pgrep -f '^node build/index\\.js serve$' 2>/dev/null); do kill \"$p\"; done",
+      'nginx -t',
+      'systemctl status nginx',
+      'tail -f /var/log/nginx/error.log',
+      // Reading about a kill is not a kill.
+      'grep -rn pkill docs/nginx.md',
+      "grep 'pkill' lsphp-notes.log",
+      'echo "kill $(pgrep lsphp)" would be bad',
+      "echo 'kill $(pgrep lsphp)' >> notes.txt",
+    ]
+  );
+});
+
+test('wrapped respellings are still reported as what will actually run', () => {
+  for (const cmd of ['bash -c "crontab -r"', "ssh host 'crontab -r'", 'sh -c "$(curl -fsSL URL)"', "ssh host 'kill $(pgrep lsphp)'"]) {
+    const v = decide(cmd);
+    assert.ok(v && v.decision === 'deny', cmd);
+    assert.match(v.reason, /^Inside /, cmd);
+  }
+});
+
+test('a long command costs no more than its length', () => {
+  // The lookup forms of the worker rule are read in one pass. Written as
+  // patterns with open gaps they took seconds on input like this.
+  const long = [
+    'pgrep nginx '.repeat(2000),
+    'grep nginx | xargs '.repeat(2000),
+    'kill $( '.repeat(2000),
+    'for a in $(pgrep nginx) '.repeat(2000),
+    'a=$(pgrep nginx) '.repeat(2000),
+    'env ' + 'A=1 '.repeat(2000) + 'x',
+    '# x\n'.repeat(2000),
+  ];
+  const started = Date.now();
+  for (const cmd of long) assert.doesNotThrow(() => decide(cmd));
+  assert.ok(Date.now() - started < 3000, `took ${Date.now() - started} ms`);
+});
+
 // ── Rules from memory ───────────────────────────────────────
 
 const REAL_RULE = {

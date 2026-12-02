@@ -29,6 +29,7 @@ import type { StorageBackend } from './storage.js';
 import { projectIdFor, syncGuardRules } from './guard-hooks.js';
 import { gatewayChat, tidy } from './migrate.js';
 import { FLAG_DIR, VERSION } from './config.js';
+import { scrubClip } from './scrub.js';
 
 // ── Reading ───────────────────────────────────────────────────
 
@@ -887,7 +888,8 @@ export async function checkVoice(storage: StorageBackend, text: string, opt: Che
   if (storage.intentCheck) {
     const body = {
       project_id: `voice:${scope === 'global' ? 'global' : opt.projectId}`,
-      work: `Draft written for ${profile.who}, to be judged for voice only (not for its facts or argument):\n\n${text.slice(0, 24_000)}`,
+      // Secrets in the draft are replaced before it leaves this machine (reported privately 2026-12-02). The local drift check above read the draft as written.
+      work: `Draft written for ${profile.who}, to be judged for voice only (not for its facts or argument):\n\n${scrubClip(text, 24_000)}`,
       intent: voiceIntent(profile),
       rules: false,
     };

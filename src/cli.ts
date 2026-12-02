@@ -16,6 +16,8 @@ import { homedir } from 'os';
 import { join } from 'path';
 import { API_BASE, VERSION, FLAG_DIR, SESSION_EXPIRY_SECONDS, COMPACTION_FLAG_MAX_AGE, SUMMARY_CONFIG, HOOK_FETCH_TIMEOUT_MS, STALE_FLAG_MAX_AGE, SMART_RECALL_COOLDOWN, SMART_RECALL_MAX_CHARS, SMART_RECALL_MIN_MSG_LENGTH, SMART_RECALL_MIN_MATCH_SCORE, AUTO_EXTRACT_COOLDOWN, AUTO_EXTRACT_MIN_USER_MESSAGES, AUTO_EXTRACT_MIN_MSG_LENGTH, POST_TOOL_USE_MAX_FIELD_CHARS, POST_TOOL_USE_MAX_EVENTS, POST_TOOL_USE_SKIP_TOOLS } from './config.js';
 import { syncGuardRules, installGuardHooks } from './guard-hooks.js';
+import { scrub, scrubClip, scrubDeep } from './scrub.js';
+import { captureAllowed, cloudAllowed, serverEnv } from './privacy.js';
 
 // Helper: read session_id from stdin hook input.
 // `prompt` is populated for UserPromptSubmit hooks (Claude Code passes the
@@ -99,18 +101,10 @@ function resolveApiKey(): string {
   const envKey = process.env.COGMEMAI_API_KEY || '';
   if (envKey) return envKey;
 
-  try {
-    const configPath = join(homedir(), '.claude.json');
-    const config = JSON.parse(readFileSync(configPath, 'utf-8'));
-    const cogmemaiEnv = config?.mcpServers?.cogmemai?.env;
-    if (cogmemaiEnv?.COGMEMAI_API_KEY) {
-      return cogmemaiEnv.COGMEMAI_API_KEY;
-    }
-  } catch {
-    // Can't read config — give up
-  }
-
-  return '';
+  // serverEnv() reads the cogmemai entry of ~/.claude.json once per process;
+  // the privacy switches (privacy.ts) are read from the same block.
+  const fromConfig = serverEnv().COGMEMAI_API_KEY;
+  return typeof fromConfig === 'string' ? fromConfig : '';
 }
 
 /**
@@ -171,12 +165,18 @@ async function hookPostJson(
  * Clean up stale flag files in ~/.cogmemai/ older than STALE_FLAG_MAX_AGE.
  * Runs opportunistically during hooks — never fails loudly.
  */
+/* Only the per-session files the hooks leave behind are swept. Until 3.34.0
+   this removed every file in the folder older than a day except errors.log,
+   and the folder also holds encryption.key, local.db, the guard files and the
+   voice profiles: the first compaction a day after setup deleted a local
+   user's key and database (found 2026-12-02). Anything not named here stays. */
+const STALE_FLAG_FILE = /^(?:compacted-|session-|summary-|topics-|events-|git-snapshot-|guard-review-)|^last-extract$/;
 function cleanStaleFlagFiles(): void {
   try {
     const files = readdirSync(FLAG_DIR);
     const now = Date.now();
     for (const file of files) {
-      if (file === 'errors.log') continue; // Don't clean the error log
+      if (!STALE_FLAG_FILE.test(file)) continue;
       const filePath = join(FLAG_DIR, file);
       try {
         const stat = statSync(filePath);
@@ -700,7 +700,7 @@ function buildCompactionSummary(transcriptPath: string, cwd: string): string {
       if (msg && msg.role === 'user') {
         const text = extractText(msg.content).trim();
         if (text.length > 30) {
-          mainTask = text.length > 400 ? text.slice(0, 400) + '...' : text;
+          mainTask = scrubClip(text, 400, '...');
           break;
         }
       }
@@ -717,7 +717,7 @@ function buildCompactionSummary(transcriptPath: string, cwd: string): string {
         const text = extractText(msg.content).trim();
         // Skip trivial replies like "yes", "ok", "do it", etc.
         if (text.length > 20) {
-          lastRequest = text.length > 400 ? text.slice(0, 400) + '...' : text;
+          lastRequest = scrubClip(text, 400, '...');
           break;
         }
       }
@@ -747,7 +747,7 @@ function buildCompactionSummary(transcriptPath: string, cwd: string): string {
       if (msg && (msg.role === 'user' || msg.role === 'assistant')) {
         const text = extractText(msg.content).trim();
         if (text.length > 15) {
-          const truncated = text.length > 200 ? text.slice(0, 200) + '...' : text;
+          const truncated = scrubClip(text, 200, '...');
           recentExchanges.push(`${msg.role}: ${truncated}`);
         }
       }
@@ -783,6 +783,8 @@ export async function runHookPrecompact(): Promise<void> {
   try {
     const apiKey = resolveApiKey();
     if (!apiKey) return;
+    // Local mode: the hooks make no request at all (reported privately 2026-12-02).
+    if (!cloudAllowed(apiKey)) return;
 
     const hookInput = readHookInput();
     const { transcript_path, cwd, session_id } = hookInput;
@@ -801,7 +803,9 @@ export async function runHookPrecompact(): Promise<void> {
       summary = `Context compacted at ${new Date().toISOString()}. Working directory: ${cwd || 'unknown'}.`;
     }
 
-    // Truncate summary to 2000 chars max
+    // The pieces were scrubbed before they were cut; this pass covers the
+    // assembled text. Truncate summary to 2000 chars max.
+    summary = scrub(summary);
     if (summary.length > 2000) {
       summary = summary.slice(0, 1997) + '...';
     }
@@ -809,13 +813,17 @@ export async function runHookPrecompact(): Promise<void> {
     // Save session summary via API — check response.ok and fall back to
     // /cogmemai/store if the summary endpoint errors. See Stop hook for
     // the same pattern and rationale.
-    let saved = await hookPostJson(
+    // Reported privately 2026-12-02: the summary is session text, so it is
+    // not uploaded with COGMEMAI_CAPTURE=off. The flag file below is still
+    // written, because context reload depends on it.
+    const upload = captureAllowed(apiKey);
+    let saved = upload && await hookPostJson(
       `${API_BASE}/cogmemai/session-summary`,
       apiKey,
       { summary, project_id: detectProjectIdForHook(cwd) },
       'precompact-session-summary'
     );
-    if (!saved) {
+    if (upload && !saved) {
       saved = await hookPostJson(
         `${API_BASE}/cogmemai/store`,
         apiKey,
@@ -942,7 +950,8 @@ function getLastUserMessage(transcriptPath: string): string {
         if (role === 'user') {
           const text = extractText(entry.message?.content || entry.content).trim();
           if (text.length > 10) {
-            return text.length > 500 ? text.slice(0, 500) : text;
+            // Sent to /cogmemai/smart-recall as the query, so scrubbed here.
+            return scrubClip(text, 500);
           }
         }
       } catch { /* skip malformed */ }
@@ -997,8 +1006,9 @@ export async function runHookContextReload(): Promise<void> {
       return;
     }
 
+    // No key, or local mode: nothing is fetched from the cloud.
     const apiKey = resolveApiKey();
-    if (!apiKey) {
+    if (!apiKey || !cloudAllowed(apiKey)) {
       if (isPostCompaction) try { unlinkSync(compactionFlag); } catch {}
       return;
     }
@@ -1175,6 +1185,8 @@ export async function runHookSessionStart(): Promise<void> {
 
     const apiKey = resolveApiKey();
     if (!apiKey) return;
+    // Local mode: the hooks make no request at all (reported privately 2026-12-02).
+    if (!cloudAllowed(apiKey)) return;
 
     // Fetch project context (same limit as new-session branch of context-reload)
     const contextLimit = 20;
@@ -1426,6 +1438,11 @@ async function trySmartRecall(
     debugLog('early_return_no_api_key');
     return;
   }
+  // The query is the user's own message: it stays here in local mode.
+  if (!cloudAllowed(apiKey)) {
+    debugLog('early_return_local_mode');
+    return;
+  }
 
   let res: Response;
   try {
@@ -1541,11 +1558,12 @@ function buildExtractionPayload(transcriptPath: string): { userMessages: string;
       const text = extractText(msg.content).trim();
       if (text.length < 15) continue;
 
+      // Scrubbed before the cut, so no half of a secret survives it.
       if (msg.role === 'user') {
         if (text.length >= AUTO_EXTRACT_MIN_MSG_LENGTH) substantialUserCount++;
-        userTexts.push(text.length > 600 ? text.slice(0, 600) + '...' : text);
+        userTexts.push(scrubClip(text, 600, '...'));
       } else if (msg.role === 'assistant') {
-        assistantTexts.push(text.length > 600 ? text.slice(0, 600) + '...' : text);
+        assistantTexts.push(scrubClip(text, 600, '...'));
       }
     } catch { /* skip malformed */ }
   }
@@ -1695,7 +1713,7 @@ function buildStopSummary(transcriptPath: string, cwd: string, lastMessage: stri
       if (msg && msg.role === 'user') {
         const text = extractText(msg.content).trim();
         if (text.length > 30) {
-          mainTask = text.length > 400 ? text.slice(0, 400) + '...' : text;
+          mainTask = scrubClip(text, 400, '...');
           break;
         }
       }
@@ -1731,7 +1749,7 @@ function buildStopSummary(transcriptPath: string, cwd: string, lastMessage: stri
   }
 
   if (lastMessage && lastMessage.length > 20) {
-    const truncated = lastMessage.length > 500 ? lastMessage.slice(0, 500) + '...' : lastMessage;
+    const truncated = scrubClip(lastMessage, 500, '...');
     parts.push(`\nFinal response: ${truncated}`);
   }
 
@@ -1750,6 +1768,48 @@ function eventsLogPath(sessionId: string): string {
   return join(FLAG_DIR, `events-${safe}.jsonl`);
 }
 
+// Events log privacy and hygiene (reported privately 2026-12-02). The log
+// holds prompts, commands and edit text, so:
+//   - every line is scrubbed of secrets before it is written (scrub.ts);
+//   - nothing is written unless it can be uploaded: an API key, a storage
+//     mode that is not local, and COGMEMAI_CAPTURE not off;
+//   - a failed upload keeps the file for one more try, marked by an empty
+//     file beside it, and the second failure removes both;
+//   - the Stop hook removes any events file untouched for 24 hours.
+
+/** True when this hook run may record session text for upload. */
+function mayCapture(): boolean {
+  return captureAllowed(resolveApiKey());
+}
+
+function eventsRetryPath(eventsPath: string): string {
+  return eventsPath + '.retry';
+}
+
+/** Remove a session's events log and its retry marker. Never throws. */
+function dropEventsLog(eventsPath: string): void {
+  try { unlinkSync(eventsPath); } catch { /* not there */ }
+  try { unlinkSync(eventsRetryPath(eventsPath)); } catch { /* not there */ }
+}
+
+/**
+ * Remove events logs and retry markers that nothing has touched for
+ * STALE_FLAG_MAX_AGE. A session that ended without a successful flush, or a
+ * machine that lost its key, must not keep session text on disk for good.
+ */
+function cleanStaleEventsLogs(): void {
+  try {
+    const now = Date.now();
+    for (const file of readdirSync(FLAG_DIR)) {
+      if (!/^events-[A-Za-z0-9_-]+\.jsonl(?:\.retry)?$/.test(file)) continue;
+      const filePath = join(FLAG_DIR, file);
+      try {
+        if ((now - statSync(filePath).mtimeMs) / 1000 > STALE_FLAG_MAX_AGE) unlinkSync(filePath);
+      } catch { /* skip files we can't stat */ }
+    }
+  } catch { /* no directory yet */ }
+}
+
 // v3.17.0 — UserPromptSubmit autonomous capture.
 // PostToolUse only sees tool calls, so preference-selection moments expressed
 // in prose ("2", "no don't", "perfect, keep doing that") are invisible to the
@@ -1760,6 +1820,7 @@ function captureUserMessageEvent(sessionId: string, prompt: string): void {
     if (!sessionId || !prompt) return;
     const text = prompt.trim();
     if (!text) return;
+    if (!mayCapture()) return; // no key, local mode, or COGMEMAI_CAPTURE=off
 
     mkdirSync(FLAG_DIR, { recursive: true });
     const path = eventsLogPath(sessionId);
@@ -1785,13 +1846,13 @@ function captureUserMessageEvent(sessionId: string, prompt: string): void {
   }
 }
 
+// Secrets are replaced first, then the field is cut, so the events log on
+// disk never holds a credential or the first half of one.
 function truncateField(val: unknown): string {
   try {
     const s = typeof val === 'string' ? val : JSON.stringify(val);
     if (!s) return '';
-    return s.length > POST_TOOL_USE_MAX_FIELD_CHARS
-      ? s.slice(0, POST_TOOL_USE_MAX_FIELD_CHARS) + '...[truncated]'
-      : s;
+    return scrubClip(s, POST_TOOL_USE_MAX_FIELD_CHARS, '...[truncated]');
   } catch {
     return '';
   }
@@ -1799,6 +1860,7 @@ function truncateField(val: unknown): string {
 
 // Redact tool inputs so the event log never stores large file contents.
 // We keep structural info (paths, commands, patterns) but drop bodies.
+// Every kept field goes through truncateField, which scrubs secrets.
 function redactToolInput(toolName: string, input: Record<string, unknown> | undefined): Record<string, unknown> {
   if (!input || typeof input !== 'object') return {};
   const out: Record<string, unknown> = {};
@@ -1829,6 +1891,7 @@ export async function runHookPostToolUse(): Promise<void> {
 
     const sessionId = String(parsed.session_id || '');
     if (!sessionId) return;
+    if (!mayCapture()) return; // no key, local mode, or COGMEMAI_CAPTURE=off
 
     const record = {
       ts: new Date().toISOString(),
@@ -1874,9 +1937,13 @@ async function flushEventsLog(sessionId: string, projectId: string, apiKey: stri
   }
 
   if (events.length === 0) {
-    try { unlinkSync(path); } catch { /* ignore */ }
+    dropEventsLog(path);
     return;
   }
+
+  // Lines are scrubbed when they are written. They are scrubbed again here
+  // because a log written by an older version may still be on disk.
+  events = events.map((e) => scrubDeep(e));
 
   // WAF-safe: send the batch base64-encoded (CMB64:) so a large/dense session
   // log of tool inputs + prose does not trip the host WAF (ModSecurity cumulative
@@ -1890,11 +1957,14 @@ async function flushEventsLog(sessionId: string, projectId: string, apiKey: stri
     'stop-extract-events'
   );
 
-  // Always delete the log after flushing — we'd rather lose one batch than
-  // re-send and create duplicate memories. Server dedups via content similarity
-  // but avoiding the round trip saves cost.
-  if (ok) {
-    try { unlinkSync(path); } catch { /* ignore */ }
+  // Delete the log once it is sent. A failed send keeps it for exactly one
+  // more try: the first failure leaves a marker, the second removes the log.
+  // Losing a batch is better than keeping session text on disk indefinitely.
+  const retry = eventsRetryPath(path);
+  if (ok || existsSync(retry)) {
+    dropEventsLog(path);
+  } else {
+    try { writeFileSync(retry, ''); } catch { dropEventsLog(path); }
   }
 }
 
@@ -2025,10 +2095,27 @@ export async function runHookStop(): Promise<void> {
       stop_hook_active: !!hookInput.stop_hook_active,
     });
 
+    // Events logs nothing has touched for a day go, whatever happens below.
+    cleanStaleEventsLogs();
+
     if (hookInput.stop_hook_active) { debugLog('early_return_stop_hook_active'); return; }
 
     const sessionId = hookInput.session_id;
     if (!sessionId) { debugLog('early_return_no_session_id'); return; }
+
+    // Reported privately 2026-12-02: in local mode, or with
+    // COGMEMAI_CAPTURE=off, nothing from the session is uploaded: no events,
+    // no summary, no auto-extract. A log left by an earlier run is removed,
+    // because it will never be sent. The local snapshot is still saved.
+    {
+      const key = resolveApiKey();
+      if (!captureAllowed(key)) dropEventsLog(eventsLogPath(sessionId));
+      if (key && !captureAllowed(key)) {
+        try { saveGitSnapshotForHook(hookInput.cwd); } catch (err) { logHookError('git-snapshot', err); }
+        debugLog(cloudAllowed(key) ? 'early_return_capture_off' : 'early_return_local_mode');
+        return;
+      }
+    }
 
     const flag = summaryFlagPath(sessionId);
     if (existsSync(flag)) {
@@ -2061,7 +2148,9 @@ export async function runHookStop(): Promise<void> {
     const projectId = detectProjectIdForHook(hookInput.cwd);
     debugLog('will_post', { project_id: projectId, summary_len: summary.length });
 
-    // Truncate
+    // The task and the final response were scrubbed before they were cut;
+    // this pass covers the assembled text. Then truncate.
+    summary = scrub(summary);
     if (summary.length > SUMMARY_CONFIG.maxSummaryChars) {
       summary = summary.slice(0, SUMMARY_CONFIG.maxSummaryChars - 3) + '...';
     }

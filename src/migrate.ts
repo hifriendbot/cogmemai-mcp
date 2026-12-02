@@ -22,6 +22,7 @@ import { CloudStorage } from './storage-cloud.js';
 import { findPack, installPack } from './packs.js';
 import { projectIdFor, syncGuardRules } from './guard-hooks.js';
 import { API_BASE, VERSION } from './config.js';
+import { scrubClip } from './scrub.js';
 
 // ── Inventory ─────────────────────────────────────────────────
 
@@ -729,7 +730,8 @@ function workDescription(opt: GateOptions): { work: string; files: string[] } {
     const m = new RegExp(`###\\s*\\d+\\.\\s*${opt.phase.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}[^\\n]*\\n([\\s\\S]*?)(?=\\n###|\\n## |$)`, 'i').exec(t);
     if (m) parts.push(`Planned work for this phase (from MIGRATION.md):\n${m[1].trim().slice(0, 3000)}`);
   }
-  return { work: parts.join('\n\n').slice(0, 24_000), files };
+  // Commit subjects, team notes and the plan excerpt go to the server: secrets are replaced first (reported privately 2026-12-02).
+  return { work: scrubClip(parts.join('\n\n'), 24_000), files };
 }
 
 export async function gate(opt: GateOptions): Promise<GateResult> {

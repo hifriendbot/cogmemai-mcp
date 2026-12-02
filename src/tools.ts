@@ -18,6 +18,7 @@ import { latestVersion } from './index.js';
 import { applyRecallBudget, resolveRecallBudget, trimRelatedPreview } from './recall-budget.js';
 import { recordWrite } from './recent-writes.js';
 import { checkVoice } from './voice.js';
+import { scrub } from './scrub.js';
 
 const MEMORY_TYPES = [
   'identity',
@@ -562,7 +563,8 @@ export function registerTools(server: McpServer, storage: StorageBackend): void 
           return wrapError(new Error(`guard_check needs cloud or hybrid mode (current: ${storage.mode}). The judgment runs on the CogmemAi server.`));
         }
         const projectId = project_id || detectProjectId();
-        const result = await storage.guardCheck({ action, kind: kind || 'action', context: context || '', project_id: projectId });
+        // Secrets are replaced before the action leaves this machine (reported privately 2026-12-02).
+        const result = await storage.guardCheck({ action: scrub(action), kind: kind || 'action', context: scrub(context || ''), project_id: projectId });
         return wrapResult(result, true);
       } catch (error) {
         return wrapError(error);
@@ -586,8 +588,9 @@ export function registerTools(server: McpServer, storage: StorageBackend): void 
           return wrapError(new Error(`review_work needs cloud or hybrid mode (current: ${storage.mode}). The judgment runs on the CogmemAi server.`));
         }
         const projectId = project_id || detectProjectId();
-        const body: Record<string, unknown> = { project_id: projectId, work };
-        if (intent) body.intent = intent;
+        // Secrets are replaced before the work leaves this machine (reported privately 2026-12-02).
+        const body: Record<string, unknown> = { project_id: projectId, work: scrub(work) };
+        if (intent) body.intent = scrub(intent);
         const result = (await storage.intentCheck(body)) as { judged?: boolean; reason?: string };
         if (result && result.judged === false && result.reason === 'no_intent') {
           return wrapResult({ ...result, hint: 'No intent document for this project. Record one with set_intent, or pass intent inline.' }, true);
