@@ -11,7 +11,7 @@
  * the CogmemAi server to be judged there.
  */
 
-import { execSync } from 'child_process';
+import { git as runGit } from './exec.js';
 import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync } from 'fs';
 import { basename, dirname, extname, isAbsolute, join, relative, sep } from 'path';
 import { FLAG_DIR } from './config.js';
@@ -38,11 +38,7 @@ const VERSION_FILES = new Set(['package.json', 'server.json', 'composer.json', '
 const CODE_EXT = new Set(['.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.py', '.php', '.rb', '.go', '.java', '.cs', '.json', '.yml', '.yaml', '.env', '.sh']);
 
 function git(args: string[], cwd: string): string {
-  try {
-    return execSync(`git ${args.join(' ')}`, { cwd, encoding: 'utf-8', timeout: GIT_TIMEOUT, stdio: ['pipe', 'pipe', 'pipe'] });
-  } catch {
-    return '';
-  }
+  return runGit(args, { cwd, timeout: GIT_TIMEOUT });
 }
 
 function changedFiles(root: string): { files: string[]; deleted: string[] } {
@@ -169,7 +165,7 @@ function checkDuplicateDefinitions(root: string, lines: string[]): string[] {
   for (const name of [...new Set(names)].slice(0, 12)) {
     const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     // --untracked matters: the duplicate usually arrives in a brand new file.
-    const out = git(['grep', '-c', '--untracked', '-E', `"(function|def)\\s+${escaped}\\s*\\("`], root);
+    const out = git(['grep', '-c', '--untracked', '-E', `(function|def)\\s+${escaped}\\s*\\(`], root);
     let total = 0;
     for (const l of out.split('\n')) {
       const i = l.lastIndexOf(':');

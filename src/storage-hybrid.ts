@@ -11,6 +11,7 @@ import type { StorageMode } from './config.js';
 import { CloudStorage } from './storage-cloud.js';
 import { LocalStorage } from './storage-local.js';
 import { getDb } from './local-db.js';
+import { tryDecrypt } from './encryption.js';
 
 export class HybridStorage implements StorageBackend {
   readonly mode: StorageMode = 'hybrid';
@@ -291,16 +292,27 @@ export class HybridStorage implements StorageBackend {
   /**
    * Push unsynced local records to cloud.
    * Called at session start (getProjectContext) and end (saveSessionSummary).
+   *
+   * The content column holds the value as it is stored, which is ciphertext
+   * whenever local encryption is on. The cloud is sent the text, the same
+   * text saveMemory sends when the first attempt succeeds (3.34.1). A row
+   * that cannot be decrypted with the key this install has is not sent: it
+   * stays queued and does not hold up the rows behind it. At most 50 rows
+   * are pushed per pass.
    */
   private async syncUnsynced(): Promise<void> {
     try {
       const db = getDb();
-      const unsynced = db.prepare('SELECT * FROM memories WHERE synced = 0 LIMIT 50').all() as Array<Record<string, unknown>>;
+      const unsynced = db.prepare('SELECT * FROM memories WHERE synced = 0 ORDER BY id').all() as Array<Record<string, unknown>>;
+      let pushed = 0;
 
       for (const mem of unsynced) {
+        if (pushed >= 50) break; // the rest goes on the next pass
+        const plain = tryDecrypt(String(mem.content || ''));
+        if (!plain.ok) continue; // not readable with this install's key: stays queued, nothing is sent
         try {
           const result = await this.cloud.saveMemory({
-            content: mem.content,
+            content: plain.text,
             memory_type: mem.memory_type,
             category: mem.category,
             subject: mem.subject,
@@ -313,6 +325,7 @@ export class HybridStorage implements StorageBackend {
 
           const cloudId = result.memory_id;
           db.prepare('UPDATE memories SET synced = 1, cloud_id = ? WHERE id = ?').run(cloudId || null, mem.id);
+          pushed++;
         } catch {
           // Stop on first failure — cloud still down
           break;

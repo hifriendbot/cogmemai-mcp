@@ -17,7 +17,7 @@
 import { spawnSync } from 'node:child_process';
 import { createCipheriv, createHash, pbkdf2Sync, randomBytes } from 'node:crypto';
 import {
-  copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeSync,
+  chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeSync,
 } from 'node:fs';
 import { createRequire } from 'node:module';
 import { homedir, tmpdir } from 'node:os';
@@ -793,6 +793,47 @@ async function parent() {
     const without = run('list', at);
     assert.equal(without.contents.keyfile_row, 'written under the key file');
     assert.match(without.contents.passphrase_row, /COGMEMAI_ENCRYPTION_KEY is not set/);
+  });
+
+  // --- File modes (POSIX; Windows uses the access list of the user profile) ---
+
+  const posix = process.platform !== 'win32';
+  const mode = (file) => statSync(file).mode & 0o777;
+  /** The database, its write-ahead log and its shared-memory file. The child is killed, so all three are on disk. */
+  const dbFilesOf = (db) => [db, db + '-wal', db + '-shm'];
+
+  test('the database, its log and its shared-memory file are readable by their owner only, and so is ~/.cogmemai', { skip: !posix }, () => {
+    const at = install();
+    run('save', at, { args: { content: 'a row to make the files', subject: 'modes_row', kill: true } });
+    for (const file of dbFilesOf(at.db)) {
+      assert.ok(existsSync(file), `${basename(file)} is on disk`);
+      assert.equal(mode(file), 0o600, `${basename(file)} is 0600`);
+    }
+    assert.equal(mode(at.dataDir), 0o700, 'the data folder is 0700');
+    assert.equal(mode(join(at.dataDir, 'encryption.key')), 0o600, 'the key file is 0600, as before');
+  });
+
+  test('a database made with open modes by an earlier version is closed to other users the next time it is opened', { skip: !posix }, () => {
+    const at = install();
+    run('save', at, { args: { content: 'written first', subject: 'first_row' } });
+    chmodSync(at.db, 0o644);
+    chmodSync(at.dataDir, 0o755);
+    const before = run('list', at);
+    assert.equal(before.contents.first_row, 'written first', 'the rows read as before');
+    run('save', at, { args: { content: 'written second', subject: 'second_row', kill: true } });
+    for (const file of dbFilesOf(at.db)) assert.equal(mode(file), 0o600, `${basename(file)} is 0600`);
+    assert.equal(mode(at.dataDir), 0o700);
+  });
+
+  test('a folder named by COGMEMAI_LOCAL_DB keeps its own mode; only the database files in it are closed', { skip: !posix }, () => {
+    const at = install();
+    const shared = join(at.home, 'shared-folder');
+    mkdirSync(shared, { recursive: true });
+    chmodSync(shared, 0o755);
+    const custom = join(shared, 'memories.db');
+    run('save', at, { db: custom, args: { content: 'kept in a folder of its own', subject: 'custom_row', kill: true } });
+    for (const file of dbFilesOf(custom)) assert.equal(mode(file), 0o600, `${basename(file)} is 0600`);
+    assert.equal(mode(shared), 0o755, 'the folder is left as it was');
   });
 }
 

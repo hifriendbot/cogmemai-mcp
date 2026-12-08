@@ -35,11 +35,12 @@ export class CloudStorage implements StorageBackend {
   // ─── Core CRUD ─────────────────────────────────────────
 
   async saveMemory(body: Record<string, unknown>): Promise<unknown> {
-    return api('/cogmemai/store', 'POST', this.encField(body, 'content'), undefined, this.apiKey);
+    // Retried like a read: the server treats an identical save as the same memory.
+    return api('/cogmemai/store', 'POST', this.encField(body, 'content'), undefined, this.apiKey, 'any');
   }
 
   async recallMemories(body: Record<string, unknown>): Promise<unknown> {
-    return api('/cogmemai/recall', 'POST', body, undefined, this.apiKey);
+    return api('/cogmemai/recall', 'POST', body, undefined, this.apiKey, 'any'); // a read
   }
 
   async getProjectContext(params: Record<string, unknown>): Promise<unknown> {
@@ -156,11 +157,13 @@ export class CloudStorage implements StorageBackend {
   }
 
   async saveCorrection(body: Record<string, unknown>): Promise<unknown> {
-    return api('/cogmemai/store', 'POST', this.encField(body, 'content'), undefined, this.apiKey);
+    // Retried like a read: the server treats an identical save as the same memory.
+    return api('/cogmemai/store', 'POST', this.encField(body, 'content'), undefined, this.apiKey, 'any');
   }
 
   async setReminder(body: Record<string, unknown>): Promise<unknown> {
-    return api('/cogmemai/store', 'POST', this.encField(body, 'content'), undefined, this.apiKey);
+    // Retried like a read: the server treats an identical save as the same memory.
+    return api('/cogmemai/store', 'POST', this.encField(body, 'content'), undefined, this.apiKey, 'any');
   }
 
   async getStaleMemories(params: Record<string, unknown>): Promise<unknown> {
@@ -178,6 +181,6 @@ export class CloudStorage implements StorageBackend {
   // ─── Proactive recall ────────────────────────────
 
   async smartRecall(body: Record<string, unknown>): Promise<unknown> {
-    return api('/cogmemai/smart-recall', 'POST', body, undefined, this.apiKey);
+    return api('/cogmemai/smart-recall', 'POST', body, undefined, this.apiKey, 'any'); // a read
   }
 }

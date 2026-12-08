@@ -41,7 +41,8 @@
  */
 
 import { execSync } from 'child_process';
-import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, statSync, unlinkSync, writeFileSync } from 'fs';
+import { gitRaw } from './exec.js';
+import { appendFileSync, existsSync, mkdirSync, readFileSync, realpathSync, renameSync, statSync, unlinkSync, writeFileSync } from 'fs';
 import { homedir } from 'os';
 import { join } from 'path';
 import { API_BASE, FLAG_DIR, HOOK_FETCH_TIMEOUT_MS, VERSION } from './config.js';
@@ -53,7 +54,9 @@ import {
   pickNoteForGrade,
   redact,
   summarizeIntentLog,
+  type DroppedPattern,
   type MemoryRule,
+  type RuleFault,
   type Verdict,
 } from './guard.js';
 import { logIntent, readIntentLog, reviewWorkingTree } from './guard-review.js';
@@ -86,12 +89,7 @@ export function resolveKey(): string {
 /** Same derivation the other hooks use: git remote path, else the directory name. */
 export function projectIdFor(cwd: string): string {
   try {
-    const remote = execSync('git remote get-url origin', {
-      encoding: 'utf-8',
-      timeout: 3000,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      cwd: cwd || undefined,
-    }).trim();
+    const remote = gitRaw(['remote', 'get-url', 'origin'], { cwd: cwd || undefined, timeout: 3000 }).trim();
     return remote.replace(/\.git$/, '').replace(/^https?:\/\/[^/]+\//, '').replace(/^git@[^:]+:/, '');
   } catch {
     let resolved = cwd || process.cwd();
@@ -111,6 +109,45 @@ function safeName(s: string): string {
 
 function cachePath(scope: 'global' | string): string {
   return join(FLAG_DIR, `guard-rules-${scope === 'global' ? 'global' : safeName(scope)}.json`);
+}
+
+/** Wait a few milliseconds without spinning. Best effort: with no wait available the caller simply goes on. */
+function pause(ms: number): void {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  } catch {
+    /* no pause available */
+  }
+}
+
+/**
+ * Replace a file the hooks read so that a reader sees the old text or the
+ * new text, never half of one (3.34.1): write beside it, then rename over
+ * it. Windows refuses the rename while another process has the file open,
+ * which a hook does for a fraction of a millisecond, so the rename is tried
+ * a few times and writing in place is the last resort.
+ */
+export function writeFileWhole(path: string, text: string): void {
+  const tmp = `${path}.${process.pid}.tmp`;
+  try {
+    writeFileSync(tmp, text);
+    for (let attempt = 0; ; attempt++) {
+      try {
+        renameSync(tmp, path);
+        return;
+      } catch (err) {
+        if (attempt >= 4) throw err;
+        pause(3);
+      }
+    }
+  } catch {
+    try {
+      unlinkSync(tmp);
+    } catch {
+      /* nothing to remove */
+    }
+    writeFileSync(path, text);
+  }
 }
 
 // ── Intent cache ──────────────────────────────────────────────
@@ -163,8 +200,8 @@ export function writeIntentCache(projectId: string, content: string, memoryId = 
       for (const p of [intentPath(projectId), intentMetaPath(projectId)]) if (existsSync(p)) unlinkSync(p);
       return;
     }
-    writeFileSync(intentPath(projectId), content);
-    writeFileSync(
+    writeFileWhole(intentPath(projectId), content);
+    writeFileWhole(
       intentMetaPath(projectId),
       JSON.stringify({ memory_id: memoryId, updated_at: updatedAt, project_id: projectId, cached_at: new Date().toISOString() })
     );
@@ -192,10 +229,22 @@ async function fetchIntent(
   }
 }
 
+const ERRORS_LOG_MAX_BYTES = 100 * 1024;
+
 function logError(where: string, err: unknown): void {
   try {
     mkdirSync(FLAG_DIR, { recursive: true });
-    appendFileSync(join(FLAG_DIR, 'errors.log'), `[${new Date().toISOString()}] ${where}: ${err instanceof Error ? err.message : String(err)}\n`);
+    const logPath = join(FLAG_DIR, 'errors.log');
+    appendFileSync(logPath, `[${new Date().toISOString()}] ${where}: ${err instanceof Error ? err.message : String(err)}\n`);
+    // Keep the newer half once the file passes about 100 KB, as the other hooks do.
+    try {
+      if (statSync(logPath).size > ERRORS_LOG_MAX_BYTES) {
+        const lines = readFileSync(logPath, 'utf-8').split('\n');
+        writeFileSync(logPath, lines.slice(Math.floor(lines.length / 2)).join('\n'));
+      }
+    } catch {
+      /* a failed trim is not worth a second error */
+    }
   } catch {
     /* never throw from logging */
   }
@@ -210,14 +259,24 @@ interface RuleCache {
   rules: MemoryRule[];
 }
 
-function readCache(path: string): MemoryRule[] {
-  try {
-    if (!existsSync(path)) return [];
-    const data = JSON.parse(readFileSync(path, 'utf-8')) as RuleCache;
-    return Array.isArray(data.rules) ? data.rules : [];
-  } catch {
-    return [];
+/**
+ * The rules in one cache file. A file that is there but does not parse is
+ * either being rewritten this instant or was left half-written. The first
+ * clears in milliseconds, so it is read again; the second is logged, because
+ * "no rules saved" and "rules that could not be read" must not look the same.
+ */
+export function readCache(path: string): MemoryRule[] {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      if (!existsSync(path)) return [];
+      const data = JSON.parse(readFileSync(path, 'utf-8')) as RuleCache;
+      return Array.isArray(data.rules) ? data.rules : [];
+    } catch (err) {
+      if (attempt < 2) pause(4);
+      else logError('guard-cache', `${path} could not be read (${err instanceof Error ? err.message : String(err)}). Remembered rules in it are not enforced until it is rewritten: run cogmemai-mcp guard sync`);
+    }
   }
+  return [];
 }
 
 /** Remembered rules that apply in `cwd`: global ones plus this project's. */
@@ -259,7 +318,7 @@ async function fetchRules(apiKey: string, params: Record<string, string>): Promi
 export async function syncGuardRules(
   apiKey: string,
   projectId: string
-): Promise<{ global: number; project: number; intent: boolean } | null> {
+): Promise<{ global: number; project: number; intent: boolean; dropped: DroppedPattern[] } | null> {
   try {
     mkdirSync(FLAG_DIR, { recursive: true });
     const globalMems = await fetchRules(apiKey, { scope: 'global' });
@@ -284,17 +343,23 @@ export async function syncGuardRules(
     }
     const cached = loadIntent(projectId);
     const intentRule = cached ? intentAsRuleMemory({ id: cached.memory_id, content: cached.content }) : null;
+    const dropped: DroppedPattern[] = [];
     const write = (scope: string, mems: Array<Record<string, unknown>>): number => {
-      const rules = compileMemoryRules(mems);
+      const rules = compileMemoryRules(mems, dropped);
       const cache: RuleCache = { synced_at: new Date().toISOString(), scope, version: VERSION, rules };
-      writeFileSync(cachePath(scope), JSON.stringify(cache, null, 2));
+      writeFileWhole(cachePath(scope), JSON.stringify(cache, null, 2));
       return rules.length;
     };
-    return {
+    const counts = {
       global: write('global', globalMems),
       project: write(projectId, intentRule ? [...projectMems, intentRule] : projectMems),
       intent: hasIntent,
     };
+    // A GUARD: line that is not a valid regex enforces nothing. Say which one.
+    for (const d of dropped) {
+      logError('guard-sync', `rule ${d.subject || d.id}: GUARD pattern not used, it is not a valid regex (${d.detail}): ${d.pattern}`);
+    }
+    return { ...counts, dropped };
   } catch (err) {
     logError('guard-sync', err);
     return null;
@@ -303,7 +368,7 @@ export async function syncGuardRules(
 
 // ── Verdict log ───────────────────────────────────────────────
 
-function logVerdict(input: Record<string, any>, command: string, verdict: Verdict | null, ruleCount: number): void {
+function logVerdict(input: Record<string, any>, command: string, verdict: Verdict | null, ruleCount: number, faults: RuleFault[] = []): void {
   try {
     mkdirSync(FLAG_DIR, { recursive: true });
     try {
@@ -314,7 +379,7 @@ function logVerdict(input: Record<string, any>, command: string, verdict: Verdic
     } catch {
       /* no log yet */
     }
-    const entry = {
+    const entry: Record<string, unknown> = {
       ts: new Date().toISOString().replace(/\.\d{3}Z$/, 'Z'),
       decision: verdict ? verdict.decision : 'allow',
       rule: verdict ? verdict.rule : null,
@@ -323,6 +388,17 @@ function logVerdict(input: Record<string, any>, command: string, verdict: Verdic
       cwd: String(input.cwd || ''),
       remembered_rules: ruleCount,
     };
+    // A remembered rule that could not be applied to this command is named
+    // on the verdict line (`slow:subject`, `invalid:subject`, `budget:0`).
+    // Slow and unreached rules also go to errors.log; an invalid pattern
+    // would repeat on every command, so it stays on the verdict line only.
+    if (faults.length) {
+      entry.rule_faults = faults.slice(0, 10).map((f) => `${f.fault}:${f.subject || f.id}`);
+      for (const f of faults) {
+        if (f.fault === 'invalid') continue;
+        logError('guard-rule', `rule ${f.subject || f.id} was not applied (${f.fault}: ${f.detail})${f.pattern ? `: ${f.pattern}` : ''}`);
+      }
+    }
     appendFileSync(GUARD_LOG_PATH, JSON.stringify(entry) + '\n');
   } catch {
     /* logging must never affect the verdict */
@@ -339,8 +415,9 @@ export async function runHookPreToolUse(): Promise<void> {
     if (!command) return;
 
     const { rules } = loadRules(String(input.cwd || process.cwd()));
-    const verdict = decide(command, rules);
-    logVerdict(input, command, verdict, rules.length);
+    const faults: RuleFault[] = [];
+    const verdict = decide(command, rules, 0, faults);
+    logVerdict(input, command, verdict, rules.length, faults);
     if (!verdict) return;
 
     console.log(
@@ -604,8 +681,9 @@ export async function runGuardCli(args: string[]): Promise<void> {
     if (!command) return;
     try {
       const { rules } = loadRules(cwd);
-      const v = decide(command, rules);
-      logVerdict({ session_id: 'shell', cwd }, command, v, rules.length);
+      const faults: RuleFault[] = [];
+      const v = decide(command, rules, 0, faults);
+      logVerdict({ session_id: 'shell', cwd }, command, v, rules.length, faults);
       if (v) {
         console.error('CogmemAi Guard. ' + v.reason);
         process.exit(2);
@@ -711,6 +789,9 @@ export async function runGuardCli(args: string[]): Promise<void> {
       process.exit(1);
     }
     console.log(`Guard rules synced for ${projectId}: ${r.global} global, ${r.project} project. Intent document: ${r.intent ? 'cached' : 'none'}.`);
+    for (const d of r.dropped) {
+      console.log(`  Not enforced: rule ${d.subject || d.id} has a GUARD pattern that is not a valid regex (${d.detail}): ${d.pattern}`);
+    }
     return;
   }
 
@@ -721,12 +802,12 @@ export async function runGuardCli(args: string[]): Promise<void> {
       process.exit(1);
     }
     const { rules } = loadRules(cwd);
-    const v = decide(command, rules);
-    if (!v) {
-      console.log('allow (silent)');
-      return;
+    const faults: RuleFault[] = [];
+    const v = decide(command, rules, 0, faults);
+    console.log(v ? `${v.decision} [${v.rule}]\n${v.reason}` : 'allow (silent)');
+    for (const f of faults) {
+      console.log(`Note: rule ${f.subject || f.id} was not applied to this command (${f.fault}: ${f.detail}).`);
     }
-    console.log(`${v.decision} [${v.rule}]\n${v.reason}`);
     return;
   }
 

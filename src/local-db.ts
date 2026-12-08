@@ -3,9 +3,9 @@
  */
 
 import Database from 'better-sqlite3';
-import { mkdirSync } from 'fs';
-import { dirname } from 'path';
-import { LOCAL_DB_PATH } from './config.js';
+import { mkdirSync, chmodSync, openSync, closeSync } from 'fs';
+import { dirname, resolve } from 'path';
+import { LOCAL_DB_PATH, FLAG_DIR } from './config.js';
 import { tryDecrypt } from './encryption.js';
 
 let db: Database.Database | null = null;
@@ -50,6 +50,30 @@ let ftsMode: FtsMode | null = null;
 let ftsMaintenance: FtsMaintenance = { mode: 'none', rebuilt: false, indexed: 0, skipped: 0, vacuumed: false };
 
 /**
+ * Owner-only permissions on the database files (3.34.1): 0600 on local.db and
+ * on its write-ahead log and shared-memory file, and 0700 on the folder when
+ * that folder is ~/.cogmemai. A folder named by COGMEMAI_LOCAL_DB is left as
+ * it is, because it may hold other things. Every step is allowed to fail: a
+ * file that is not there yet, a file owned by someone else, or Windows, where
+ * the access list of the user profile applies instead. Never throws.
+ */
+function restrictPermissions(): void {
+  const dir = dirname(LOCAL_DB_PATH);
+  try {
+    if (resolve(dir) === resolve(FLAG_DIR)) chmodSync(dir, 0o700);
+  } catch {
+    // Not ours to change.
+  }
+  for (const suffix of ['', '-wal', '-shm']) {
+    try {
+      chmodSync(LOCAL_DB_PATH + suffix, 0o600);
+    } catch {
+      // Not there yet.
+    }
+  }
+}
+
+/**
  * Get or create the SQLite database connection.
  */
 export function getDb(): Database.Database {
@@ -57,6 +81,15 @@ export function getDb(): Database.Database {
 
   // Ensure directory exists
   mkdirSync(dirname(LOCAL_DB_PATH), { recursive: true });
+
+  // Create the file owner-only before SQLite opens it: SQLite gives the
+  // write-ahead log and the shared-memory file the mode of the database file.
+  try {
+    closeSync(openSync(LOCAL_DB_PATH, 'a', 0o600));
+  } catch {
+    // If the file cannot be created, opening it below raises the error.
+  }
+  restrictPermissions();
 
   db = new Database(LOCAL_DB_PATH);
   db.pragma('journal_mode = WAL');
@@ -67,6 +100,7 @@ export function getDb(): Database.Database {
 
   ftsMode = null;
   initSchema(db);
+  restrictPermissions(); // the log and the shared-memory file exist now
   return db;
 }
 

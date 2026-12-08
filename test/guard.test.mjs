@@ -598,7 +598,7 @@ test('review does not hand back a note that was just written', () => {
 // ── Shell adapter ───────────────────────────────────────────
 
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, writeFileSync, chmodSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, chmodSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { GUARD_SH } from '../build/guard-hooks.js';
@@ -611,10 +611,29 @@ test('shell adapter denies via BASH_ENV before anything runs', { skip: !haveBash
   const shim = join(dir, 'cogmemai-mcp');
   writeFileSync(shim, `#!/bin/sh\nexec node "${resolve('build/index.js').replace(/\\/g, '/')}" "$@"\n`);
   chmodSync(shim, 0o755);
+  // Stand-ins for every program the commands below name. They sit first on
+  // PATH and only record that they were called, so this test can never reach
+  // a real crontab, a real host or a real process, whatever the adapter does.
+  const calls = join(dir, 'calls.txt');
+  writeFileSync(calls, '');
+  for (const name of ['crontab', 'ssh', 'pkill']) {
+    const stub = join(dir, name);
+    writeFileSync(stub, `#!/bin/sh\necho "${name} $*" >> "${calls.replace(/\\/g, '/')}"\nexit 0\n`);
+    chmodSync(stub, 0o755);
+  }
   const guardSh = join(dir, 'guard.sh');
   writeFileSync(guardSh, GUARD_SH);
   const env = { ...process.env, PATH: `${dir}${process.platform === 'win32' ? ';' : ':'}${process.env.PATH}`, BASH_ENV: guardSh, COGMEMAI_GUARD_LOG: join(dir, 'log.jsonl') };
-  const run = (cmd, extra = {}) => spawnSync('bash', ['-c', cmd], { encoding: 'utf-8', env: { ...env, ...extra } });
+  // stdin is closed rather than piped: Node hands a child a socket for a piped
+  // stdin, and a top-level bash that finds a socket there takes itself for a
+  // remote shell and reads ~/.bashrc in place of BASH_ENV.
+  const run = (cmd, extra = {}) => spawnSync('bash', ['-c', cmd], { encoding: 'utf-8', stdio: ['ignore', 'pipe', 'pipe'], env: { ...env, ...extra } });
+
+  // Nothing below runs unless the stand-ins are what the names resolve to.
+  const resolved = run('command -v crontab; command -v ssh; command -v pkill', { COGMEMAI_GUARD_OFF: '1' }).stdout.trim().split(/\r?\n/);
+  const standIn = (line, name) => line.replace(/\\/g, '/').toLowerCase().endsWith(`${dir.replace(/\\/g, '/').toLowerCase().split('/').pop()}/${name}`);
+  assert.ok(resolved.length === 3 && standIn(resolved[0], 'crontab') && standIn(resolved[1], 'ssh') && standIn(resolved[2], 'pkill'),
+    `the stand-ins are not first on PATH (${resolved.join(' | ')}); nothing was run`);
 
   const denied = run('crontab -l | grep -v x | crontab -');
   assert.equal(denied.status, 2);
@@ -622,6 +641,8 @@ test('shell adapter denies via BASH_ENV before anything runs', { skip: !haveBash
 
   const remote = run('ssh deploy@203.0.113.10 "pkill -u www lsphp"');
   assert.equal(remote.status, 2);
+
+  assert.equal(readFileSync(calls, 'utf-8'), '', 'a denied command reached the program it names');
 
   const ok = run('echo ok');
   assert.equal(ok.status, 0);

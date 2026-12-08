@@ -7,7 +7,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { writeFileSync, readFileSync, mkdirSync, existsSync, readdirSync } from 'fs';
 import { join } from 'path';
-import { execSync } from 'child_process';
+import { gitRaw, isCommitId } from './exec.js';
 import type { StorageBackend } from './storage.js';
 import { detectProjectId } from './project.js';
 import { TOOL_ANNOTATIONS } from './tool-annotations.js';
@@ -866,9 +866,9 @@ export function registerTools(server: McpServer, storage: StorageBackend): void 
       try {
         const projectId = detectProjectId();
         const result = await storage.extractMemories({
-          user_message,
-          assistant_response: assistant_response || '',
-          previous_context: previous_context || '',
+          user_message: scrub(user_message),
+          assistant_response: scrub(assistant_response || ''),
+          previous_context: scrub(previous_context || ''),
           project_id: projectId,
         });
         return wrapResult(result);
@@ -1340,7 +1340,7 @@ export function registerTools(server: McpServer, storage: StorageBackend): void 
       try {
         const projectId = detectProjectId();
         const result = await storage.saveSessionSummary({
-          summary,
+          summary: scrub(summary),
           project_id: projectId,
         });
         resetDebt();
@@ -1892,27 +1892,15 @@ export function registerTools(server: McpServer, storage: StorageBackend): void 
         let currentStatus: string[] = [];
 
         try {
-          currentBranch = execSync('git branch --show-current', {
-            encoding: 'utf-8',
-            timeout: 3000,
-            stdio: ['pipe', 'pipe', 'pipe'],
-          }).trim();
+          currentBranch = gitRaw(['branch', '--show-current'], { timeout: 3000 }).trim();
         } catch { /* not a git repo */ }
 
         try {
-          currentCommit = execSync('git rev-parse HEAD', {
-            encoding: 'utf-8',
-            timeout: 3000,
-            stdio: ['pipe', 'pipe', 'pipe'],
-          }).trim();
+          currentCommit = gitRaw(['rev-parse', 'HEAD'], { timeout: 3000 }).trim();
         } catch { /* no commits */ }
 
         try {
-          const statusOutput = execSync('git status --porcelain', {
-            encoding: 'utf-8',
-            timeout: 5000,
-            stdio: ['pipe', 'pipe', 'pipe'],
-          }).trim();
+          const statusOutput = gitRaw(['status', '--porcelain'], { timeout: 5000 }).trim();
           if (statusOutput) {
             currentStatus = statusOutput.split('\n').map((l) => l.trim()).filter(Boolean);
           }
@@ -1931,6 +1919,10 @@ export function registerTools(server: McpServer, storage: StorageBackend): void 
         let snapshot: { branch: string; commit: string; timestamp: number };
         try {
           snapshot = JSON.parse(readFileSync(snapshotPath, 'utf-8'));
+          // The snapshot is read back from disk, so its fields are checked before they are used:
+          // a commit that is not a hex object id is handled like a corrupted file.
+          if (!snapshot || typeof snapshot !== 'object' || typeof snapshot.branch !== 'string' || snapshot.branch.length > 255) throw new Error('bad snapshot');
+          if (snapshot.commit !== '' && !isCommitId(snapshot.commit)) throw new Error('bad snapshot');
         } catch {
           saveGitSnapshot(snapshotPath, currentBranch, currentCommit);
           return wrapResult({ message: 'Previous snapshot was corrupted. Current state saved.', current: { branch: currentBranch, commit: currentCommit.slice(0, 8) } });
@@ -1945,11 +1937,7 @@ export function registerTools(server: McpServer, storage: StorageBackend): void 
         let commitsBetween: string[] = [];
         if (snapshot.commit && currentCommit && snapshot.commit !== currentCommit) {
           try {
-            const log = execSync(`git log --oneline ${snapshot.commit.slice(0, 8)}..HEAD`, {
-              encoding: 'utf-8',
-              timeout: 5000,
-              stdio: ['pipe', 'pipe', 'pipe'],
-            }).trim();
+            const log = gitRaw(['log', '--oneline', `${snapshot.commit}..HEAD`], { timeout: 5000 }).trim();
             if (log) {
               commitsBetween = log.split('\n').filter(Boolean);
             }
@@ -1957,11 +1945,7 @@ export function registerTools(server: McpServer, storage: StorageBackend): void 
 
           // Files changed between commits
           try {
-            const diffStat = execSync(`git diff --stat ${snapshot.commit.slice(0, 8)}..HEAD`, {
-              encoding: 'utf-8',
-              timeout: 5000,
-              stdio: ['pipe', 'pipe', 'pipe'],
-            }).trim();
+            const diffStat = gitRaw(['diff', '--stat', `${snapshot.commit}..HEAD`], { timeout: 5000 }).trim();
             if (diffStat) {
               changes.push(`Files changed since last session:\n${diffStat}`);
             }

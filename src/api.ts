@@ -21,10 +21,62 @@ function retryDelay(attempt: number): number {
 }
 
 /**
- * Fetch with exponential backoff retry and request timeout.
+ * How far a request may be repeated.
+ *
+ * 'any':    a read, or a write the server treats as the same write when it
+ *           arrives twice. Sent again after a network error, a timeout and
+ *           every retryable status.
+ * 'unsent': a request that changes something or costs something. Sent again
+ *           only when the server cannot have acted on the first one: the
+ *           connection was never made, the connection was reset at once (a
+ *           kept-alive connection the server had already closed), or the
+ *           server answered 429 or 503. After a timeout, a connection lost
+ *           later on, or a 500, 502 or 504 the outcome is unknown, so the
+ *           caller gets the error instead of a second execution.
  */
-async function fetchWithRetry(url: string, options: RequestInit, timeoutMs?: number): Promise<Response> {
-  const retryable = RETRY_CONFIG.retryableStatusCodes as readonly number[];
+export type RetryMode = 'any' | 'unsent';
+
+// Failures raised before any byte of the request left this machine.
+const NOT_SENT_CODES = new Set(['ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH', 'UND_ERR_CONNECT_TIMEOUT']);
+// The connection was dropped under the request.
+const RESET_CODES = new Set(['ECONNRESET', 'EPIPE', 'UND_ERR_SOCKET']);
+const RESET_TEXT = /socket hang up|other side closed/i;
+// A reset this soon after an attempt began means the request landed on a
+// kept-alive connection the server had already closed, so nothing ran.
+const STALE_SOCKET_MS = 1000;
+// Answers that mean the server turned the request away without doing the work.
+const REFUSED_STATUS: readonly number[] = [429, 503];
+
+function causeOf(err: unknown): { code?: unknown; message?: unknown } {
+  const cause = (err as { cause?: unknown } | null)?.cause;
+  return cause && typeof cause === 'object' ? (cause as { code?: unknown; message?: unknown }) : {};
+}
+
+function neverSent(err: unknown): boolean {
+  const code = causeOf(err).code;
+  return typeof code === 'string' && NOT_SENT_CODES.has(code);
+}
+
+function connectionReset(err: unknown): boolean {
+  const { code, message } = causeOf(err);
+  if (typeof code === 'string' && RESET_CODES.has(code)) return true;
+  const own = err instanceof Error ? err.message : '';
+  return RESET_TEXT.test(`${typeof message === 'string' ? message : ''} ${own}`);
+}
+
+/** Retry-After in milliseconds, or null when the header is absent or is not a whole number of seconds. */
+function retryAfterMs(res: Response): number | null {
+  const raw = (res.headers.get('retry-after') || '').trim();
+  if (!/^\d{1,6}$/.test(raw)) return null;
+  return Number(raw) * 1000;
+}
+
+/**
+ * Fetch with exponential backoff retry and request timeout. See RetryMode for
+ * which failures lead to a second attempt.
+ */
+async function fetchWithRetry(url: string, options: RequestInit, timeoutMs?: number, mode: RetryMode = 'any'): Promise<Response> {
+  const retryable = mode === 'any' ? (RETRY_CONFIG.retryableStatusCodes as readonly number[]) : REFUSED_STATUS;
   const timeout = timeoutMs || FETCH_TIMEOUT_MS;
   let lastError: Error | null = null;
 
@@ -32,6 +84,7 @@ async function fetchWithRetry(url: string, options: RequestInit, timeoutMs?: num
     // AbortController for per-request timeout
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), timeout);
+    const startedAt = Date.now();
 
     try {
       const res = await fetch(url, { ...options, signal: controller.signal });
@@ -49,20 +102,37 @@ async function fetchWithRetry(url: string, options: RequestInit, timeoutMs?: num
         return res;
       }
 
-      // Retryable server error — retry if attempts remain
+      // Retryable status: retry if attempts remain
       if (attempt < RETRY_CONFIG.maxRetries) {
-        await new Promise((r) => setTimeout(r, retryDelay(attempt)));
+        const asked = retryAfterMs(res);
+        // A server that asks for a longer wait than a tool call should be
+        // held for gets no second attempt: the caller sees its answer now.
+        if (asked !== null && asked > RETRY_CONFIG.maxDelayMs) {
+          return res;
+        }
+        await new Promise((r) => setTimeout(r, Math.max(asked ?? 0, retryDelay(attempt))));
         continue;
       }
 
-      return res; // Final attempt — return whatever we got
+      return res; // Final attempt: return whatever we got
     } catch (err) {
       clearTimeout(timeoutId);
       lastError = err instanceof Error ? err : new Error(String(err));
 
+      // Judged on the error as fetch raised it, before the timeout message replaces it.
+      const repeatable =
+        mode === 'any' ||
+        neverSent(lastError) ||
+        (connectionReset(lastError) && Date.now() - startedAt < STALE_SOCKET_MS);
+
       // Make timeout errors more descriptive
       if (lastError.name === 'AbortError') {
         lastError = new Error(`Request timed out after ${timeout}ms`);
+      }
+
+      if (!repeatable) {
+        // The server may have done the work. Sending it again could do it twice.
+        throw lastError;
       }
 
       if (attempt < RETRY_CONFIG.maxRetries) {
@@ -137,16 +207,21 @@ async function safeParseJson(res: Response, url: string): Promise<unknown> {
 
 /**
  * Make an authenticated API request to the CogmemAi backend.
+ *
+ * `retry` says how far the request may be repeated (see RetryMode). Left out,
+ * a GET is 'any' and every other method is 'unsent'.
  */
 export async function api(
   path: string,
   method: 'GET' | 'POST' | 'PATCH' | 'DELETE' = 'GET',
   body?: Record<string, unknown>,
   timeoutMs?: number,
-  apiKeyOverride?: string
+  apiKeyOverride?: string,
+  retry?: RetryMode
 ): Promise<unknown> {
   const url = `${API_BASE}${path}`;
   const key = apiKeyOverride || API_KEY;
+  const mode: RetryMode = retry || (method === 'GET' ? 'any' : 'unsent');
 
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
@@ -175,7 +250,7 @@ export async function api(
     if (qs) {
       const separator = url.includes('?') ? '&' : '?';
       const fullUrl = `${url}${separator}${qs}`;
-      const res = await fetchWithRetry(fullUrl, { method, headers }, timeoutMs);
+      const res = await fetchWithRetry(fullUrl, { method, headers }, timeoutMs, mode);
       const data = await safeParseJson(res, fullUrl);
       if (!res.ok) {
         if (res.status === 402) {
@@ -189,7 +264,7 @@ export async function api(
     }
   }
 
-  const res = await fetchWithRetry(url, options, timeoutMs);
+  const res = await fetchWithRetry(url, options, timeoutMs, mode);
   const data = await safeParseJson(res, url);
 
   if (!res.ok) {

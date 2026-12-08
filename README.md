@@ -18,6 +18,15 @@ Every rogue-Ai story is the same story: an Ai acted, and nothing stood between t
 
 ## What's New in v3
 
+### Maintenance Release: Guard, Shell Commands, Hybrid Sync, Retries (v3.34.1)
+
+- **Guard.** A saved rule now reads a quoted single word as the word, so `npm "publish"` matches a rule about `npm publish`. A command handed to a shell is judged in more of its spellings: `bash --login -c`, `bash -euo pipefail -c`, `bash.exe -c`, `ksh -c`, a `$'...'` string, `eval '...'`, and a heredoc that feeds a shell on any line. A heredoc that only writes a file (`cat <<'EOF' > notes.md`) is no longer read as commands. A saved pattern that never finishes is set aside for that command and named in the log, and `guard sync` names a `GUARD:` line that is not a valid regex. The rule cache is replaced whole when it is rewritten.
+- **Commands the package runs.** Git is started without a shell, with its arguments passed one by one, and on Windows a `git.cmd`, `git.bat` or `git.exe` in the project folder is no longer picked up in place of git. `migrate gate --since` and the saved state behind `get_file_changes` are checked before they reach git, and `setup` accepts only a key shaped like a key.
+- **Hybrid mode.** A memory saved while the cloud was unreachable was pushed later in its locally encrypted form, so the cloud copy could not be read. The push now sends the text.
+- **Retries.** A write other than a save is no longer repeated after a timeout or a 500, 502 or 504, so an import or an extraction cannot run twice.
+- **Scrubbing.** The scrubber knows more names for a secret (`credentials`, `cred`, `access_code`, password in German, French, Spanish, Portuguese, Dutch, Russian, Chinese and Japanese), full-width `:` and `=`, and GitLab and Hugging Face tokens. `save_session_summary` and `extract_memories` scrub the session text they pass along.
+- **File modes.** On macOS and Linux the local database files are readable by your user only.
+
 ### Security Release: A Wider Guard, Scrubbed Uploads, a Text-Free Local Index (v3.34.0)
 
 Upgrade if you run local or hybrid mode with the Claude Code hooks installed: the first fix below is a data-loss bug.
@@ -48,7 +57,7 @@ The README said in one place that local mode needs no key and in three others th
 
 ### The Safe Memory That Keeps Ai in Line (v3.32.3)
 
-No code change. The package now says plainly what Guard and Review are for: the Ai you run should never be the one in the rogue-Ai headlines. Rules you save are enforced before an action happens, whether that action is a shell command, a message, a purchase or a change, and finished work is reviewed against what you asked. See [Guard](#guard), [Rule Packs](#rule-packs) and [Intent](#intent).
+No code change. The package now says plainly what Guard and Review are for: the Ai you run should never be the one in the rogue-Ai headlines. Rules you save are enforced on shell commands before they run, through the Guard hooks. For any other action (a message, a purchase, a change) the Ai asks first with the `guard_check` tool and gets allow, ask or deny against the same rules. Finished work is reviewed against what you asked. See [Guard](#guard), [Rule Packs](#rule-packs) and [Intent](#intent).
 
 ### A Character Budget for Recall (v3.32.0)
 
@@ -156,7 +165,7 @@ CogmemAi now runs three ways, pick the one that fits your workflow:
 
 **Local mode keeps your data on your machine.** A free API key is required for registration (like a software license key), but all your data stays local. Full-text search (FTS5) provides quality recall. Works offline after initial setup. When you're ready for semantic search and the full Intelligence Engine, upgrading to cloud takes one command.
 
-**Hybrid mode is for developers who travel or work on unreliable networks.** Saves to both local and cloud simultaneously. Reads from cloud when available, falls back to local when offline. Unsynced memories automatically push to cloud when connectivity returns.
+**Hybrid mode is for developers who travel or work on unreliable networks.** Saves to both local and cloud simultaneously. Reads from cloud when available, falls back to local when offline. When the cloud is unreachable, a save is kept locally and pushed once the connection returns. The push sends the text of the memory. A memory this install cannot decrypt, for example one saved under a different passphrase, is not sent and stays queued locally.
 
 ### Intelligence Engine + Auto-Skills (v3.5)
 
@@ -271,7 +280,7 @@ CogmemAi includes a [Claude Skill](https://github.com/hifriendbot/cogmemai-mcp/t
 
 ```bash
 npx cogmemai-mcp setup          # Interactive setup wizard
-npx cogmemai-mcp setup <key>    # Setup with API key
+npx cogmemai-mcp setup <key>    # Setup with API key (cm_ followed by letters and digits; anything else is refused)
 npx cogmemai-mcp verify         # Test connection and show usage
 npx cogmemai-mcp --version      # Show installed version
 npx cogmemai-mcp help           # Show all commands
@@ -305,12 +314,16 @@ CogmemAi Guard is two Claude Code hooks, installed by `setup` (or by `guard inst
 | Piping a downloaded script into a shell | runs code nobody has read |
 | `pkill` or `killall` of shared server workers by name | aborts every in-flight request on a shared host |
 
-Quoted strings and heredoc bodies are stripped before the rules run, so writing a dangerous command into a notes file is not the same as running it. The payload of `ssh host "..."`, `bash -c "..."`, and a heredoc fed to a shell is judged as if typed directly.
+Quoted strings and heredoc bodies are stripped before the rules run, so writing a dangerous command into a notes file is not the same as running it: `cat > deploy.sh <<'EOF'` and `cat <<'EOF' > notes.md` only write a file. A command handed to a shell is judged as if typed directly. That covers the quoted string after `ssh host`, after `eval`, and after `-c` for sh, bash, zsh, dash, ksh and ash (also `bash.exe`, with options such as `--login` or `-euo pipefail` in front, and with the string written as `"..."`, `'...'`, `$'...'` or `$"..."`). It also covers a heredoc whose own line feeds ssh or a shell (`bash <<'EOF'`, `cat <<'EOF' | bash`), on any line of the command.
 
 **Rules from memory.** Rule memories (`save_rule`, or any memory with type `rule`) are compiled into patterns and cached locally at session start, so the pre-check needs no network. Two sources:
 
 - A line reading `GUARD: <regex>` is used as written, case-insensitive. `GUARD: off` keeps a rule advisory only.
 - A backticked command that follows NEVER, DO NOT, or MUST NOT in the same sentence, when it is shaped like a command (a command name plus at least one argument, no placeholders). `NEVER run \`pkill -u www lsphp\`` is enough.
+
+A remembered rule reads a quoted single word as the word, so `npm "publish"` and `npm 'pub'lish` match a rule about `npm publish`. A longer quoted string is still data.
+
+A `GUARD:` pattern that is not a valid regex is not enforced, and `guard sync` names the rule it belongs to. A pattern that takes too long on a command is skipped for that command only: the other rules still apply, and the skipped rule is named in the `rule_faults` field of the verdict line and in `~/.cogmemai/errors.log`.
 
 When a remembered rule fires, the reason quotes the rule and names it, and the way forward is to run the command yourself or delete the rule with `delete_rule`.
 
@@ -318,7 +331,7 @@ When a remembered rule fires, the reason quotes the rule and names it, and the w
 
 **The log.** Every verdict, including silent allows, is appended to `~/.cogmemai/guard-verdicts.jsonl` (override with `COGMEMAI_GUARD_LOG`) with the decision, the rule, a redacted copy of the command, the session, and the working directory. `guard status` summarizes it.
 
-**Every tool, not just Claude Code (v3.25.0).** Cursor, Codex, Gemini CLI, Cline, and plain scripts all end up running `bash -c "<command>"`, and non-interactive bash sources the file named in `BASH_ENV` before it runs anything, with the full command in `BASH_EXECUTION_STRING`. `cogmemai-mcp guard shell-install` writes that file and points `BASH_ENV` at it, so every such shell hands its command to the same engine, the same rule cache, and the same log, and exits with status 2 and the reason on stderr when denied. zsh is covered through `ZSH_EXECUTION_STRING`. Set `COGMEMAI_GUARD_OFF=1` to skip one process; `guard shell-remove` undoes the install. Not covered: `sh -c` on systems where `sh` is dash, and the body of a script file (only the `-c` string is judged).
+**Every tool, not just Claude Code (v3.25.0).** Cursor, Codex, Gemini CLI, Cline, and plain scripts all end up running `bash -c "<command>"`, and non-interactive bash sources the file named in `BASH_ENV` before it runs anything, with the full command in `BASH_EXECUTION_STRING`. `cogmemai-mcp guard shell-install` writes that file and points `BASH_ENV` at it, so every such shell hands its command to the same engine, the same rule cache, and the same log, and exits with status 2 and the reason on stderr when denied. zsh is judged through `ZSH_EXECUTION_STRING` when `~/.zshenv` sources the same file. `guard shell-install` adds its lines to `~/.zshenv` only if that file already exists. On an account without one, run `touch ~/.zshenv` and then `guard shell-install` again. Set `COGMEMAI_GUARD_OFF=1` to switch the adapter off for a process; child processes inherit the variable, so everything started from that process is unjudged too. `guard shell-remove` undoes the install. Not covered: `sh -c` on any system (dash does not read `BASH_ENV`, and bash started as `sh` ignores it), a shell started without `BASH_ENV` in its environment, a top-level bash whose standard input is a socket (bash takes itself for a remote shell there and reads `~/.bashrc` in place of `BASH_ENV`, so it is judged only if your `~/.bashrc` reaches the lines the installer added), the body of a script file (only the `-c` string is judged), and commands put together when they run, such as a command name held in a variable (`R=rm; $R -rf dir`) or words joined with `$IFS`.
 
 **What it is not.** It is not a sandbox and not a substitute for git, backups, or review. A blanket `Bash` entry in `permissions.allow` makes an "ask" verdict inert, which is why the guard denies rather than asks.
 
@@ -334,7 +347,7 @@ Five packs ship today: `devsecops` (40 rules), `aws` (20), `azure` (18), `gcp` (
 
 ## Migrate
 
-`cogmemai-mcp migrate assess --target aws|azure|gcp [--path DIR] [--out FILE] [--model ID] [--force] [--no-rules] [--dry-run]` inventories the repository, writes the migration scope as the project intent, stores the plan, risks and cost drivers as memories, writes `MIGRATION.md`, and installs the `migrate` and target cloud packs. `cogmemai-mcp migrate gate "<phase>" [--notes "..."] [--since REF]` reviews a phase against the scope and passes at coverage 80 or more with no violations; `migrate status` lists the assessment, gates and risks on record. The inventory sends names and counts only (dependency names, environment variable names, hostnames, file names of secret-looking files), never file contents or values. The assessment and the gate are judged calls and run on the paid tiers; the inventory and the packs work on every tier.
+`cogmemai-mcp migrate assess --target aws|azure|gcp [--path DIR] [--out FILE] [--model ID] [--force] [--no-rules] [--dry-run]` inventories the repository, writes the migration scope as the project intent, stores the plan, risks and cost drivers as memories, writes `MIGRATION.md`, and installs the `migrate` and target cloud packs. `cogmemai-mcp migrate gate "<phase>" [--notes "..."] [--since REF]` reviews a phase against the scope and passes at coverage 80 or more with no violations; `migrate status` lists the assessment, gates and risks on record. `--since` takes any git revision (a tag, a branch, a commit id, `HEAD~3`, `main@{2 days ago}`) and is handed to git as a single argument; a value that starts with a dash is refused. The inventory sends names and counts only (dependency names, environment variable names, hostnames, file names of secret-looking files), never file contents or values. The assessment and the gate are judged calls and run on the paid tiers; the inventory and the packs work on every tier.
 
 ## Voice
 
@@ -617,8 +630,10 @@ Current plans and limits: [hifriendbot.com/pricing](https://hifriendbot.com/pric
 
 ## Privacy & Security
 
-- **🛡️ Quantum-safe encryption at rest.** Memory content is encrypted with quantum-resistant cryptography, in cloud mode and local mode. Protected against both current threats and future quantum computers. In local mode the subject, category and tags are not encrypted, and the search index shows which words occur in each memory.
+- **🛡️ Quantum-safe encryption at rest.** Memory content is encrypted with quantum-resistant cryptography, in cloud mode and local mode. Protected against both current threats and future quantum computers. In local mode the subject, category and tags are not encrypted, and the search index shows which words occur in each memory. In local and hybrid mode the default encryption key is generated for you and kept in `~/.cogmemai` beside the database. It protects a copy of `local.db` on its own. It does not protect against someone who can read your whole home folder, or a backup or sync that carries the folder along. Set `COGMEMAI_ENCRYPTION_KEY` to use a passphrase that is never written to disk. On macOS and Linux the database files are readable by your user only (0600), and so is `~/.cogmemai` (0700).
 - **What leaves your machine is limited and scrubbed.** In cloud and hybrid mode the Claude Code hooks send short excerpts of each session so memories build themselves: your prompts, the commands and edits your Ai makes (each field cut to 500 characters), a session summary, and, for a project with an intent document, the diff of the turn for the intent review. Whole files and whole repositories are never uploaded. Before anything is sent or written to the local events log, secrets are replaced with a marker such as `[redacted:password]`: API keys, tokens, passwords, private keys, and credentials inside URLs and commands. A secret with no recognisable shape can still get through, so keep real credentials out of prompts. To send none of it, set `COGMEMAI_CAPTURE=off` and `COGMEMAI_INTENT_REVIEW=off`, or use local mode.
+- **What you save is stored as written.** Memories you save yourself (`save_memory`, `save_rule`, `update_memory`, `import_memories`, `ingest_document`, corrections and reminders) are stored exactly as written, so do not save a credential you would not want stored. Session text passed along by `save_session_summary` and `extract_memories` is scrubbed like the hook uploads.
+- **Retries never repeat a write.** Reads and saves are retried automatically after a transient network or server error. Any other write (import, extract, ingest, consolidate, update, delete, feedback, intent, guard and review checks) is retried only when the server cannot have acted on it: the connection was never made or was reset at once, or the server answered 429 or 503. After a timeout or a 500, 502 or 504 you get the error straight away, so nothing runs twice.
 - **API keys cryptographically hashed** (irreversible) server-side.
 - **All traffic over HTTPS.**
 - **No model training** on your data. Ever.

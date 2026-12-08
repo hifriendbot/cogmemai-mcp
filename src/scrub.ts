@@ -1,12 +1,23 @@
 /**
  * CogmemAi shared secret scrubber.
  *
- * One place that knows what a credential looks like. Every body a hook or a
- * tool sends to the CogmemAi server, and every line the hooks write to the
- * session events log, goes through scrub() first, so a key pasted into a
- * prompt, typed into a shell command, written into a file or sitting in a
- * diff leaves this machine as "[redacted:kind]" and nothing else.
+ * One place that knows what a credential looks like.
+ *
+ * What goes through scrub() before it leaves this machine (3.34.1):
+ *   - everything the hooks send to the CogmemAi server, and every line they
+ *     write to the session events log;
+ *   - the text of the guard_check and review_work tools, the draft sent by
+ *     voice check and the notes sent by migrate gate;
+ *   - the session text passed along by the save_session_summary and
+ *     extract_memories tools.
+ * There, a key pasted into a prompt, typed into a shell command, written
+ * into a file or sitting in a diff is sent as "[redacted:kind]" and nothing
+ * else.
  * (Reported privately 2026-12-02: the hooks sent that text as it was.)
+ *
+ * What does not: a memory saved on purpose is stored exactly as written.
+ * save_memory, save_rule, update_memory, import_memories, ingest_document,
+ * corrections and reminders are not scrubbed.
  *
  * What it promises:
  *   - Where the secret is the value of an assignment, the key name stays and
@@ -145,6 +156,7 @@ function looksGenerated(s: string): boolean {
 const TOKEN_KINDS = [
   'anthropic-key', 'sk-key', 'sendgrid-key', 'github-token', 'npm-token', 'slack-token',
   'stripe-key', 'google-api-key', 'aws-access-key-id', 'cogmemai-key', 'jwt', 'hex-key',
+  'gitlab-token', 'huggingface-token',
 ];
 const TOKEN_RE = new RegExp(
   [
@@ -160,6 +172,8 @@ const TOKEN_RE = new RegExp(
     '\\b(cm_[a-f0-9]{32,})',
     '\\b(eyJ[A-Za-z0-9_\\-]{8,}(?:\\.[A-Za-z0-9_\\-]{4,}){0,2})',
     '\\b(0x[a-fA-F0-9]{64})\\b',
+    '\\b(glpat-[A-Za-z0-9_\\-]{20,})',
+    '\\b(hf_[A-Za-z0-9]{30,})',
   ].join('|'),
   'g'
 );
@@ -178,6 +192,8 @@ function scrubTokens(seg: string): string {
     if (kind === 'sk-key' && !looksGenerated(m.slice(3))) return m; // sk-some-css-class-name
     if (kind === 'slack-token' && !/\d/.test(m)) return m;
     if (kind === 'jwt' && m.split('.').length !== 3) return m; // base64 of JSON, not a signed token
+    // hf_ and one long lowercase word is an identifier. A token has a digit or mixed case.
+    if (kind === 'huggingface-token' && !/\d/.test(m) && !(/[a-z]/.test(m.slice(3)) && /[A-Z]/.test(m))) return m;
     return mark(kind);
   });
 }
@@ -197,13 +213,24 @@ function scrubUrls(seg: string): string {
 // value. Found by the core word; everything around it is checked in code.
 const CORE_RE = new RegExp(
   [
-    'pass(?:word|wd|phrase)?',
+    'pass(?:word|wort|wd|phrase)?',
     'pwd',
+    // The word for password in German, Spanish, Portuguese, French, Dutch,
+    // Russian, Chinese and Japanese.
+    'kennwort',
+    'contrase(?:ñ|n)a',
+    'senha',
+    'mot[_\\-. ]?de[_\\-. ]?passe',
+    'wachtwoord',
+    'пароль',
+    '密[码碼]',
+    'パスワード',
+    'cred(?:ential)?s?',
     'client[_\\-. ]?secret',
     'secret',
     'token',
     'api[_\\-. ]?key',
-    'access[_\\-. ]?key',
+    'access[_\\-. ]?(?:key|code)',
     'private[_\\-. ]?key',
     '(?:encryption|signing|master)[_\\-. ]?key',
     '(?:nonce|logged[_\\-.]?in)[_\\-.](?:key|salt)',
@@ -213,7 +240,7 @@ const CORE_RE = new RegExp(
   ].join('|'),
   'gi'
 );
-const LONG_CORE = /^(?:password|passwd|passphrase|secret|token|mnemonic|authorization)$/i;
+const LONG_CORE = /^(?:password|passwd|passphrase|passwort|kennwort|secret|token|mnemonic|authorization|credentials?)$/i;
 // What may follow the core word inside the key name (DB_PASSWORD_2,
 // SECRET_KEY_BASE, client_secret_value, AUTH_SALT). Only ever tested against
 // a tail of at most 32 characters.
@@ -233,15 +260,23 @@ const WORDS_ONLY = /^[a-z]+(?: [a-z]+){3,}\s*$/;
 const SCHEME = /^(?:bearer|basic|token|digest|negotiate|apikey|api-key)$/i;
 const QUOTED_SCHEME = /^(bearer|basic|token|digest|negotiate|apikey|api-key)(\s+)(\S[\s\S]*)$/i;
 
+const FOREIGN_PASSWORD = /^(?:kennwort|contrase|senha|mot|wachtwoord|пароль|密|パス)/;
+// fetch(url, { credentials: 'include' }): a mode, not a credential.
+const CREDENTIALS_MODE = /^(?:include|omit|same-origin)$/i;
+// The full-width colon and equals sign a CJK input method types for : and =.
+const WIDE_COLON = '：';
+const WIDE_EQUALS = '＝';
+
 function kindForKey(key: string, core: string): string {
   const k = key.toLowerCase();
   if (/secret[_\-. ]?access[_\-. ]?key/.test(k)) return 'aws-secret-key';
   if (/client[_\-. ]?secret/.test(k)) return 'client-secret';
   if (/private[_\-. ]?key/.test(k)) return 'private-key';
   const c = core.toLowerCase();
-  if (c.startsWith('pass') || c === 'pwd') return 'password';
+  if (c.startsWith('pass') || c === 'pwd' || FOREIGN_PASSWORD.test(c)) return 'password';
+  if (c.startsWith('cred')) return 'credentials';
   if (c.startsWith('api')) return 'api-key';
-  if (c.startsWith('access')) return 'access-key';
+  if (c.startsWith('access')) return c.endsWith('code') ? 'access-code' : 'access-key';
   if (c === 'mnemonic' || c.startsWith('seed')) return 'seed-phrase';
   if (c === 'token') return 'token';
   if (c.startsWith('auth')) return 'auth';
@@ -273,6 +308,8 @@ function unquotedEnd(s: string, from: number, stopAtPunct: boolean): number {
   for (; i < s.length; i++) {
     const ch = s[i];
     if (ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r') break;
+    // Full-width comma, full stop, semicolon and enumeration comma: never part of a value.
+    if (ch === '，' || ch === '。' || ch === '；' || ch === '、') break;
     if (ch === '&' && AMP_SEPARATES.test(s.slice(i, i + 48))) break;
     if (!stopAtPunct) continue;
     if (
@@ -359,7 +396,8 @@ function scrubAssignments(seg: string): string {
     pos = skipBlanks(seg, pos);
     const gapBefore = pos - afterKey;
     let form: 'tight' | 'spaced' | 'colon' | 'flag' | 'comma' | 'is';
-    const sep = seg[pos];
+    const wide = seg[pos] === WIDE_COLON || seg[pos] === WIDE_EQUALS;
+    const sep = seg[pos] === WIDE_COLON ? ':' : seg[pos] === WIDE_EQUALS ? '=' : seg[pos];
     if (sep === '=') {
       const next = seg[pos + 1];
       if (next === '=' || next === '~') continue; // a comparison
@@ -426,6 +464,7 @@ function scrubAssignments(seg: string): string {
       const content = seg.slice(start, end);
       CORE_RE.lastIndex = Math.max(end, CORE_RE.lastIndex);
       if (!content.trim() || isReference(content)) continue;
+      if (/^cred/i.test(core) && CREDENTIALS_MODE.test(content.trim())) continue;
       // A value that only repeats its own key is a label or a field name.
       if (flat(content) === flat(key)) continue;
       // f('password', 'token'): a list of names, not a key and its value.
@@ -492,6 +531,7 @@ function scrubAssignments(seg: string): string {
     }
 
     if (isReference(value) || LITERALS.has(value.toLowerCase()) || isNameReference(value)) continue;
+    if (/^cred/i.test(core) && CREDENTIALS_MODE.test(value)) continue;
     if (next === '(' || next === '[') continue; // a call or an index, not a literal
     if (form === 'flag') {
       // --password value. In a sentence the next word is just a word, and
@@ -504,7 +544,7 @@ function scrubAssignments(seg: string): string {
     } else if (form === 'is') {
       if (!strongValue(value)) continue; // "the token is expired" stays
     } else if (form === 'colon') {
-      if (gapAfter === 0 && !keyQuoted) continue; // a:b, a CSS pseudo-class
+      if (gapAfter === 0 && !keyQuoted && !wide) continue; // a:b, a CSS pseudo-class
       // key: value as configuration or a quoted header: the value stands
       // alone to the end of the line or of the string. Anywhere else, and
       // when more words follow, only what reads as a password goes.
@@ -562,7 +602,10 @@ function scrubCommands(seg: string): string {
 
 // Secrets whose key and value are not joined by = or :.
 
-const SECRET_PART = new Set(['password', 'passwd', 'pass', 'pwd', 'passphrase', 'secret', 'token', 'apikey', 'auth', 'authtoken', 'salt', 'mnemonic']);
+const SECRET_PART = new Set([
+  'password', 'passwd', 'pass', 'pwd', 'passphrase', 'secret', 'token', 'apikey', 'auth', 'authtoken', 'salt', 'mnemonic',
+  'cred', 'creds', 'credential', 'credentials', 'passwort', 'kennwort', 'senha', 'contrasena', 'contraseña',
+]);
 const KEY_PAIR = new Set(['api', 'access', 'private', 'encryption', 'signing', 'master', 'nonce']);
 const TAIL_PART = /^(?:key|token|secret|salt|value|val|string|str|code|pass|password|b64|base64|base|access|private|plain|raw|live|test|prod|dev|v?\d{1,2})$/;
 

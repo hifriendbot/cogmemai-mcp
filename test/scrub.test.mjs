@@ -55,6 +55,8 @@ const FAKE = {
   hexKey: j('0', 'x', hex(64)),
   password: 'Tr0ub4dor&3xyz',
   basic: Buffer.from('aladdin:opensesame').toString('base64'),
+  gitlab: j('gl', 'pat-', body(20)),
+  huggingface: j('h', 'f_', body(34)),
 };
 const pem = (kind) => j('-----BEGIN ', kind, 'PRIVATE KEY-----\n', [body(64), body(64), body(40) + '=='].join('\n'), '\n-----END ', kind, 'PRIVATE KEY-----');
 
@@ -120,6 +122,29 @@ const SHAPES = [
   ['WordPress salt', `define('AUTH_KEY',         '${body(64)}');`, body(64), "define('AUTH_KEY',         '[redacted:auth]');"],
   ['seed phrase', 'seed phrase: abandon ability able about above absent absorb abstract', 'abandon ability able about above absent absorb abstract', 'seed phrase: [redacted:seed-phrase]'],
   ['encryption key', `COGMEMAI_ENCRYPTION_KEY=${body(32)}`, body(32), 'COGMEMAI_ENCRYPTION_KEY=[redacted:'],
+  // Key names beyond the English password words (3.34.1).
+  ['credentials', `credentials = ${FAKE.password}`, FAKE.password, 'credentials = [redacted:credentials]'],
+  ['cred, quoted', `db.cred = "${FAKE.password}"`, FAKE.password, 'db.cred = "[redacted:credentials]"'],
+  ['creds in an env name', `export CREDS_B64=${Buffer.from(FAKE.password).toString('base64')}`, Buffer.from(FAKE.password).toString('base64'), 'export CREDS_B64=[redacted:credentials]'],
+  ['creds in JSON', `{"creds": "${FAKE.password}", "region": "eu"}`, FAKE.password, '"creds": "[redacted:credentials]", "region": "eu"'],
+  ['creds, name and value on two lines', `env:\n  - name: REGISTRY_CREDS\n    value: ${FAKE.password}\n  - name: REGION\n    value: eu`, FAKE.password, '  - name: REGION\n    value: eu'],
+  ['access code', 'access_code = 99118822', '99118822', 'access_code = [redacted:access-code]'],
+  ['German key name', `Passwort = ${FAKE.password}`, FAKE.password, 'Passwort = [redacted:password]'],
+  ['German key name, Kennwort', `DB_KENNWORT=${FAKE.password}`, FAKE.password, 'DB_KENNWORT=[redacted:password]'],
+  ['Russian key name', `пароль = ${FAKE.password}`, FAKE.password, 'пароль = [redacted:password]'],
+  ['Russian key name, capitalised', `Пароль: ${FAKE.password}`, FAKE.password, 'Пароль: [redacted:password]'],
+  ['French key name', `mot de passe: ${FAKE.password}`, FAKE.password, 'mot de passe: [redacted:password]'],
+  ['French key name, space before the colon', `Mot de passe : ${FAKE.password}`, FAKE.password, 'Mot de passe : [redacted:password]'],
+  ['Spanish key name', `contraseña: ${FAKE.password}`, FAKE.password, 'contraseña: [redacted:password]'],
+  ['Portuguese key name', `senha = ${FAKE.password}`, FAKE.password, 'senha = [redacted:password]'],
+  ['Dutch key name', `wachtwoord = ${FAKE.password}`, FAKE.password, 'wachtwoord = [redacted:password]'],
+  ['Chinese key name, full-width colon', `密码：${FAKE.password}`, FAKE.password, '密码：[redacted:password]'],
+  ['Japanese key name', `パスワード: ${FAKE.password}`, FAKE.password, 'パスワード: [redacted:password]'],
+  ['full-width colon', `password：${FAKE.password}`, FAKE.password, 'password：[redacted:password]'],
+  ['full-width equals', `password＝${FAKE.password}`, FAKE.password, 'password＝[redacted:password]'],
+  ['full-width colon, then a full-width comma', `password：${FAKE.password}，然后重启服务`, FAKE.password, '，然后重启服务'],
+  ['GitLab token', `mirror with ${FAKE.gitlab} tonight`, FAKE.gitlab, 'mirror with [redacted:gitlab-token] tonight'],
+  ['Hugging Face token', `log in with ${FAKE.huggingface} first`, FAKE.huggingface, 'log in with [redacted:huggingface-token] first'],
 ];
 
 test('every secret shape is replaced and the text around it survives', () => {
@@ -258,6 +283,38 @@ const ORDINARY = [
   'eyJhbGciOiJIUzI1NiJ9 is how the base64 of a JSON object starts',
   'The -----BEGIN CERTIFICATE----- line marks a public certificate.',
   'Die Straße ist naß. 日本語のテキスト. Ünïcödé stays as it is.',
+  // The words added in 3.34.1, where they are not a key and its value.
+  "fetch(url, { credentials: 'include' })",
+  'fetch(url, { credentials: "same-origin", mode: "cors" })',
+  'credentials: omit',
+  'const credentials = await getCredentials();',
+  'credentials = service_account.Credentials.from_service_account_file(path)',
+  'withCredentials: true',
+  'AWS_SHARED_CREDENTIALS_FILE=~/.aws/credentials',
+  "credentialsId: 'deploy-key-id'",
+  'The credentials are stored in the vault and rotated monthly.',
+  'credentials: ${{ secrets.REGISTRY }}',
+  'creds = load_creds()',
+  'creds = userCreds',
+  'cred = None',
+  'credits: 100',
+  'incredible: yes it is',
+  'sacred = 5',
+  'Das Passwort ist am Dienstag geändert worden.',
+  'Passwort: siehe den Eintrag im Tresor',
+  'mot de passe oublié ? Cliquez ici.',
+  'contraseña incorrecta, intente de nuevo',
+  'Забыли пароль? Нажмите здесь.',
+  'access code: see the door panel',
+  'Enter the access code 4 times to lock the keypad.',
+  'access_code = params[:code]',
+  '时间：2026-12-08 12:00',
+  '注意：password123 太弱了',
+  'from huggingface_hub import hf_hub_download',
+  'path = hf_hub_download(repo_id="org/model", filename="config.json")',
+  'hf_transformersmodelconfigurationloaderfactory = None',
+  'A GitLab personal access token starts with glpat- and is shown once.',
+  'glpat-<your-token-here>',
   '',
   'ok',
 ];
@@ -400,8 +457,14 @@ const CANARY = {
   draft: j('rk', '_live_', 'DRAFT', body(20)),
   action: j('gh', 'u_', 'ACTION', body(30)),
   work: j('sk', '-ant-', 'api03-', 'WORK', body(36)),
+  summary: j('gh', 's_', 'SUMMARY', body(30)),
+  extract: j('np', 'm_', 'EXTRACT', body(32)),
 };
 const ALL_CANARIES = Object.values(CANARY);
+// Not a canary: a memory saved on purpose must arrive exactly as it was written.
+const KEPT = j('gh', 'p_', 'KEPT', body(32));
+/** A free-text field as the client sent it: base64 with a CMB64: mark on the paths that wrap it. */
+const sentText = (v) => (typeof v === 'string' && v.startsWith('CMB64:') ? Buffer.from(v.slice(6), 'base64').toString('utf8') : v);
 
 let server;
 let apiBase = '';
@@ -767,6 +830,59 @@ test('end to end: the guard_check and review_work tools send their text with sec
   const sentReview = JSON.parse(review[0].body);
   assert.ok(sentReview.work.includes('Wired the summariser and set ANTHROPIC_API_KEY=[redacted:anthropic-key] in the deploy script, then ran the suite.'), sentReview.work);
   assert.ok(sentReview.intent.includes('Ship the summariser.') && sentReview.intent.includes('must never be committed.'), sentReview.intent);
+});
+
+/** Drive the stdio server with tool calls numbered from 2, and return once each has answered. */
+async function callTools(box, calls) {
+  const rpc = (id, method, params) => JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n';
+  const input =
+    rpc(1, 'initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'scrub-test', version: '1' } }) +
+    JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n' +
+    calls.map(([name, args], i) => rpc(i + 2, 'tools/call', { name, arguments: args })).join('');
+  const done = (out, child) => {
+    const ids = out.split('\n').filter(Boolean).map((l) => { try { return JSON.parse(l).id; } catch { return null; } });
+    if (calls.every((_, i) => ids.includes(i + 2))) child.stdin.end();
+  };
+  return runEntry(box, [], input, {}, done);
+}
+
+test('end to end: the save_session_summary and extract_memories tools send their session text with secrets replaced', async () => {
+  const box = sandbox();
+  requests = [];
+  const run = await callTools(box, [
+    ['save_session_summary', { summary: `Rotated the CI token to ${CANARY.summary} and redeployed staging. Next: update the runbook.` }],
+    ['extract_memories', {
+      user_message: `Remember that the publish step reads ${CANARY.extract} from the registry config.`,
+      assistant_response: `Noted. I set NPM_TOKEN=${CANARY.extract} in the deploy script.`,
+      previous_context: `Earlier the user pasted ${CANARY.extract} into the chat.`,
+    }],
+  ]);
+  const summaries = to('/cogmemai/session-summary');
+  const extracts = to('/cogmemai/extract');
+  assert.equal(summaries.length, 1, 'save_session_summary reached the mock; stderr: ' + run.stderr);
+  assert.equal(extracts.length, 1, 'extract_memories reached the mock; stderr: ' + run.stderr);
+  const summary = sentText(JSON.parse(summaries[0].body).summary);
+  assertNoCanary(summary, 'the summary sent by save_session_summary');
+  assert.equal(summary, 'Rotated the CI token to [redacted:github-token] and redeployed staging. Next: update the runbook.');
+  const extract = JSON.parse(extracts[0].body);
+  for (const field of ['user_message', 'assistant_response', 'previous_context']) {
+    assertNoCanary(String(sentText(extract[field])), `${field} sent by extract_memories`);
+  }
+  assert.equal(sentText(extract.user_message), 'Remember that the publish step reads [redacted:npm-token] from the registry config.');
+  assert.equal(sentText(extract.assistant_response), 'Noted. I set NPM_TOKEN=[redacted:npm-token] in the deploy script.');
+  assert.equal(sentText(extract.previous_context), 'Earlier the user pasted [redacted:npm-token] into the chat.');
+});
+
+test('end to end: a memory saved on purpose is stored exactly as it was written', async () => {
+  const box = sandbox();
+  requests = [];
+  const content = `The deploy token for the canary project is ${KEPT} and DB_PASSWORD=${FAKE.password} on staging.`;
+  const run = await callTools(box, [
+    ['save_memory', { content, subject: 'canary_deploy_token', memory_type: 'context', category: 'ops', importance: 5, scope: 'project' }],
+  ]);
+  const stores = to('/cogmemai/store');
+  assert.equal(stores.length, 1, 'save_memory reached the mock; stderr: ' + run.stderr);
+  assert.equal(sentText(JSON.parse(stores[0].body).content), content);
 });
 
 test('end to end: COGMEMAI_INTENT_REVIEW=off sends no diff and the local checks still run', { skip: !haveGit }, async () => {

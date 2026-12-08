@@ -17,7 +17,7 @@
 
 import { readdirSync, readFileSync, statSync, writeFileSync, existsSync } from 'node:fs';
 import { join, relative, extname, basename, sep } from 'node:path';
-import { execSync } from 'node:child_process';
+import { git as runGit, isGitRev } from './exec.js';
 import { CloudStorage } from './storage-cloud.js';
 import { findPack, installPack } from './packs.js';
 import { projectIdFor, syncGuardRules } from './guard-hooks.js';
@@ -132,12 +132,8 @@ function readText(path: string, max = MAX_READ_BYTES): string {
   }
 }
 
-function git(args: string, cwd: string): string {
-  try {
-    return execSync(`git ${args}`, { cwd, encoding: 'utf-8', timeout: 8000, stdio: ['pipe', 'pipe', 'pipe'] }).trim();
-  } catch {
-    return '';
-  }
+function git(args: string[], cwd: string): string {
+  return runGit(args, { cwd, timeout: 8000 }).trim();
 }
 
 function count<T>(map: Map<T, number>, key: T, n = 1): void {
@@ -393,13 +389,13 @@ export function inventory(root: string): Inventory {
   inv.env_vars = { total: envSorted.length, secret_like: envSorted.filter((n) => SECRET_NAME.test(n)).length, names: envSorted.slice(0, 60) };
   inv.external_hosts = [...hosts].sort((a, b) => b[1] - a[1]).slice(0, 25).map(([host, refs]) => ({ host, refs }));
   inv.secrets_risk = [...risks].sort().slice(0, 20);
-  const remote = git('remote get-url origin', root);
-  if (remote || git('rev-parse --is-inside-work-tree', root) === 'true') {
+  const remote = git(['remote', 'get-url', 'origin'], root);
+  if (remote || git(['rev-parse', '--is-inside-work-tree'], root) === 'true') {
     inv.git = {
       remote: remote.replace(/\/\/[^@]+@/, '//'),
-      commits: Number(git('rev-list --count HEAD', root)) || 0,
-      last_commit: git('log -1 --format=%cs', root),
-      contributors: git('shortlog -sn HEAD', root).split('\n').filter(Boolean).length,
+      commits: Number(git(['rev-list', '--count', 'HEAD'], root)) || 0,
+      last_commit: git(['log', '-1', '--format=%cs'], root),
+      contributors: git(['shortlog', '-sn', 'HEAD'], root).split('\n').filter(Boolean).length,
     };
   }
   return inv;
@@ -532,6 +528,14 @@ export function parsePlan(text: string): Plan {
   return JSON.parse(stripped.slice(start, end + 1)) as Plan;
 }
 
+/**
+ * A phase name as it is printed inside a command a person will paste: double quotes become single quotes, and the
+ * characters a shell still acts on inside double quotes ($ ` \ ! %) and line breaks are dropped.
+ */
+export function phaseForCommand(name: unknown): string {
+  return String(name ?? '').replace(/"/g, "'").replace(/[$`\\!%\r\n]/g, ' ').replace(/ {2,}/g, ' ').trim();
+}
+
 export function renderPlan(scope: string, plan: Plan, inv: Inventory, target: string, when: string): string {
   const out: string[] = [];
   out.push(scope.trim(), '');
@@ -547,7 +551,7 @@ export function renderPlan(scope: string, plan: Plan, inv: Inventory, target: st
     plan.phases.forEach((p, i) => {
       out.push(`### ${i + 1}. ${p.name}`, '');
       for (const w of p.work || []) out.push(`- ${w}`);
-      out.push('', `Gate: ${p.gate}`, '', `Run: \`cogmemai-mcp migrate gate "${p.name.replace(/"/g, "'")}"\``, '');
+      out.push('', `Gate: ${p.gate}`, '', `Run: \`cogmemai-mcp migrate gate "${phaseForCommand(p.name)}"\``, '');
     });
   }
   if (plan.risks?.length) {
@@ -615,7 +619,8 @@ export async function assess(opt: AssessOptions): Promise<{ file: string; intent
     if (cur && cur.exists && !opt.force) {
       intentState = 'kept (the project already has an intent; pass --force to replace it with the migration scope)';
     } else {
-      await storage.setIntent({ project_id: inv.project_id, content: scope.trim(), changed_by: 'user' });
+      // The scope was drafted by the model, not written by the owner, and is recorded that way.
+      await storage.setIntent({ project_id: inv.project_id, content: scope.trim(), changed_by: 'agent' });
       intentState = cur && cur.exists ? 'replaced' : 'installed';
     }
   } catch (e) {
@@ -708,20 +713,24 @@ export interface GateResult {
 }
 
 function workDescription(opt: GateOptions): { work: string; files: string[] } {
-  const root = git('rev-parse --show-toplevel', opt.cwd) || opt.cwd;
+  const root = git(['rev-parse', '--show-toplevel'], opt.cwd) || opt.cwd;
   const since = opt.since || '';
+  // --since is handed to git as one argument, so it must be something git reads as a revision and never as an option.
+  if (since && !isGitRev(since)) {
+    throw new Error('--since must be a git revision (a tag, a branch, a commit id, HEAD~3) and cannot start with a dash.');
+  }
   const parts: string[] = [];
   parts.push(`Migration phase: ${opt.phase}`);
   if (opt.notes) parts.push(`Notes from the team: ${opt.notes}`);
   let files: string[] = [];
-  if (git('rev-parse --is-inside-work-tree', root) === 'true') {
+  if (git(['rev-parse', '--is-inside-work-tree'], root) === 'true') {
     const range = since ? `${since}..HEAD` : '';
-    const log = git(`log ${range || '-30'} --format="%cs %s" --no-merges`, root);
+    const log = git(['log', range || '-30', '--format=%cs %s', '--no-merges'], root);
     if (log) parts.push(`Commits${since ? ` since ${since}` : ' (last 30)'}:\n${log.split('\n').slice(0, 60).join('\n')}`);
-    const stat = git(`diff --stat ${since ? range : 'HEAD~30..HEAD'}`, root) || git('diff --stat', root);
+    const stat = git(['diff', '--stat', since ? range : 'HEAD~30..HEAD'], root) || git(['diff', '--stat'], root);
     if (stat) parts.push(`Changed files:\n${stat.split('\n').slice(-80).join('\n')}`);
-    files = (git(`diff --name-only ${since ? range : 'HEAD~30..HEAD'}`, root) || git('diff --name-only', root)).split('\n').filter(Boolean).slice(0, 40);
-    const dirty = git('status --porcelain', root);
+    files = (git(['diff', '--name-only', since ? range : 'HEAD~30..HEAD'], root) || git(['diff', '--name-only'], root)).split('\n').filter(Boolean).slice(0, 40);
+    const dirty = git(['status', '--porcelain'], root);
     if (dirty) parts.push(`Uncommitted:\n${dirty.split('\n').slice(0, 40).join('\n')}`);
   }
   const plan = join(root, 'MIGRATION.md');

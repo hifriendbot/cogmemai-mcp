@@ -23,7 +23,7 @@ test('the stale-file sweep removes old session files and keeps everything else',
     mkdirSync(dir);
     const old = new Date(Date.now() - 25 * 3600 * 1000);
     const keep = ['encryption.key', 'encryption.salt', 'local.db', 'local.db-wal', 'guard.sh', 'guard-rules-global.json', 'guard-verdicts.jsonl', 'voice-global.json', 'intent-demo.md', 'intent-log.jsonl', 'recent-writes.json', 'debt.json', 'errors.log', 'something-else.txt'];
-    const sweep = ['compacted-abc', 'session-abc', 'summary-abc', 'topics-abc.json', 'events-abc.jsonl', 'git-snapshot-abc.json', 'guard-review-abc', 'last-extract'];
+    const sweep = ['compacted-abc', 'session-abc', 'summary-abc', 'topics-abc.json', 'events-abc.jsonl', 'git-snapshot-abc.json', 'guard-review-abc', 'last-extract', 'guard-rules-global.json.1234.tmp', 'intent-demo.md.1234.tmp'];
     for (const f of [...keep, ...sweep]) {
       writeFileSync(join(dir, f), 'x');
       utimesSync(join(dir, f), old, old);

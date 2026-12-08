@@ -11,6 +11,7 @@
 
 import { createInterface } from 'readline';
 import { execSync } from 'child_process';
+import { gitRaw, isApiKeyShape, runClaude } from './exec.js';
 import { readFileSync, writeFileSync, mkdirSync, existsSync, unlinkSync, readdirSync, statSync, appendFileSync, realpathSync } from 'fs';
 import { homedir } from 'os';
 import { join } from 'path';
@@ -65,12 +66,7 @@ function topicCachePath(projectId: string): string {
 // Detect project ID from git remote (for hook context)
 function detectProjectIdForHook(cwd: string): string {
   try {
-    const remote = execSync('git remote get-url origin', {
-      encoding: 'utf-8',
-      timeout: 3000,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      cwd: cwd || undefined,
-    }).trim();
+    const remote = gitRaw(['remote', 'get-url', 'origin'], { cwd: cwd || undefined, timeout: 3000 }).trim();
     return remote
       .replace(/\.git$/, '')
       .replace(/^https?:\/\/[^/]+\//, '')
@@ -170,7 +166,7 @@ async function hookPostJson(
    and the folder also holds encryption.key, local.db, the guard files and the
    voice profiles: the first compaction a day after setup deleted a local
    user's key and database (found 2026-12-02). Anything not named here stays. */
-const STALE_FLAG_FILE = /^(?:compacted-|session-|summary-|topics-|events-|git-snapshot-|guard-review-)|^last-extract$/;
+const STALE_FLAG_FILE = /^(?:compacted-|session-|summary-|topics-|events-|git-snapshot-|guard-review-)|^last-extract$|^(?:guard-rules-|intent-).+\.\d+\.tmp$/;
 function cleanStaleFlagFiles(): void {
   try {
     const files = readdirSync(FLAG_DIR);
@@ -289,7 +285,7 @@ async function saveVersionMemory(apiKey: string): Promise<void> {
 
 function isClaudeInstalled(): boolean {
   try {
-    execSync('claude --version', { stdio: 'pipe', timeout: 5000 });
+    runClaude(['--version'], 5000);
     return true;
   } catch {
     return false;
@@ -297,28 +293,28 @@ function isClaudeInstalled(): boolean {
 }
 
 function configureClaudeCode(apiKey: string, mode?: string): { success: boolean; error?: string } {
-  const envParts = [];
-  if (apiKey) envParts.push(`-e COGMEMAI_API_KEY=${apiKey}`);
-  if (mode && mode !== 'cloud') envParts.push(`-e COGMEMAI_MODE=${mode}`);
-  const envStr = envParts.join(' ');
+  // The key becomes part of a command line, so it has to look like a key first.
+  if (apiKey && !isApiKeyShape(apiKey)) {
+    return { success: false, error: 'the API key has characters a CogmemAi key never has' };
+  }
+  const add = ['mcp', 'add', 'cogmemai', 'cogmemai-mcp'];
+  if (apiKey) add.push('-e', `COGMEMAI_API_KEY=${apiKey}`);
+  if (mode === 'local' || mode === 'hybrid') add.push('-e', `COGMEMAI_MODE=${mode}`);
+  add.push('--scope', 'user');
 
   try {
-    execSync(
-      `claude mcp add cogmemai cogmemai-mcp ${envStr} --scope user`,
-      { stdio: 'pipe', timeout: 10000 }
-    );
+    runClaude(add, 10000);
     return { success: true };
   } catch (err: any) {
     // If cogmemai already exists, remove and re-add
     try {
-      execSync(`claude mcp remove cogmemai --scope user`, { stdio: 'pipe', timeout: 5000 });
-      execSync(
-        `claude mcp add cogmemai cogmemai-mcp ${envStr} --scope user`,
-        { stdio: 'pipe', timeout: 10000 }
-      );
+      runClaude(['mcp', 'remove', 'cogmemai', '--scope', 'user'], 5000);
+      runClaude(add, 10000);
       return { success: true };
     } catch (retryErr: any) {
-      return { success: false, error: retryErr.message || 'Failed to configure' };
+      // The failed command line carries the key: keep it out of the message.
+      const message = String(retryErr.message || 'Failed to configure');
+      return { success: false, error: apiKey ? message.split(apiKey).join('<your key>') : message };
     }
   }
 }
@@ -365,14 +361,14 @@ export async function runSetup(providedKey?: string): Promise<void> {
     log(`  ${BOLD}Step 2:${RESET} Enter your API key`);
     log(`  ${DIM}Get a free key at: https://hifriendbot.com/developer/${RESET}`);
     log('');
-    let localApiKey = providedKey || '';
+    let localApiKey = (providedKey || '').trim();
     if (!localApiKey) {
       localApiKey = await prompt(`  API Key (cm_...): `);
       localApiKey = localApiKey.trim();
     }
 
-    if (!localApiKey || !localApiKey.startsWith('cm_')) {
-      warn('Invalid API key. Get a free key at: https://hifriendbot.com/developer/');
+    if (!isApiKeyShape(localApiKey)) {
+      warn('Invalid API key. A key is "cm_" followed by letters and digits. Get a free key at: https://hifriendbot.com/developer/');
       return;
     }
 
@@ -450,9 +446,9 @@ export async function runSetup(providedKey?: string): Promise<void> {
   log('');
 
   // Step 2: Get API key
-  let apiKey = providedKey || process.env.COGMEMAI_API_KEY || '';
+  let apiKey = (providedKey || process.env.COGMEMAI_API_KEY || '').trim();
 
-  if (apiKey && apiKey.startsWith('cm_')) {
+  if (isApiKeyShape(apiKey)) {
     log(`  Using API key: ${DIM}${apiKey.slice(0, 6)}...${apiKey.slice(-4)}${RESET}`);
   } else {
     log(`  ${BOLD}Step 2:${RESET} Enter your CogmemAi API key`);
@@ -461,9 +457,9 @@ export async function runSetup(providedKey?: string): Promise<void> {
     apiKey = await prompt(`  API key (cm_...): `);
   }
 
-  if (!apiKey || !apiKey.startsWith('cm_')) {
+  if (!isApiKeyShape(apiKey)) {
     log('');
-    fail('Invalid API key. Keys start with "cm_".');
+    fail('Invalid API key. A key is "cm_" followed by letters and digits.');
     log(`  Get your free key at: ${CYAN}https://hifriendbot.com/developer/${RESET}`);
     log('');
     process.exitCode = 1;
@@ -850,7 +846,6 @@ export async function runHookPrecompact(): Promise<void> {
       flag,
       JSON.stringify({
         timestamp: Math.floor(Date.now() / 1000),
-        key_prefix: apiKey.slice(0, 8),
         session_id,
       })
     );
@@ -2240,14 +2235,14 @@ function saveGitSnapshotForHook(cwd: string): void {
 
   let branch = '';
   let commit = '';
-  const execOpts = { encoding: 'utf-8' as const, timeout: 3000, stdio: ['pipe', 'pipe', 'pipe'] as ['pipe', 'pipe', 'pipe'], cwd: cwd || undefined };
+  const execOpts = { timeout: 3000, cwd: cwd || undefined };
 
   try {
-    branch = execSync('git branch --show-current', execOpts).trim();
+    branch = gitRaw(['branch', '--show-current'], execOpts).trim();
   } catch { /* not a git repo */ }
 
   try {
-    commit = execSync('git rev-parse HEAD', execOpts).trim();
+    commit = gitRaw(['rev-parse', 'HEAD'], execOpts).trim();
   } catch { /* no commits */ }
 
   if (branch || commit) {

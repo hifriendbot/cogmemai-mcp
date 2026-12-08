@@ -13,7 +13,7 @@
  * MCP server instance correctly tags memories when reused across projects.
  */
 
-import { execSync } from 'child_process';
+import { gitRaw } from './exec.js';
 import { realpathSync } from 'fs';
 
 const cache = new Map<string, string>();
@@ -33,12 +33,7 @@ export function detectProjectId(): string {
 
   let projectId: string;
   try {
-    const remote = execSync('git remote get-url origin', {
-      cwd: baseDir,
-      encoding: 'utf-8',
-      timeout: 3000,
-      stdio: ['pipe', 'pipe', 'pipe'],
-    }).trim();
+    const remote = gitRaw(['remote', 'get-url', 'origin'], { cwd: baseDir, timeout: 3000 }).trim();
 
     projectId = remote
       .replace(/\.git$/, '')

@@ -31,6 +31,8 @@
  * comments say which, so nobody simplifies a rule without knowing its cost.
  */
 
+import { Script, createContext, type Context } from 'vm';
+
 export type Decision = 'deny' | 'ask';
 
 export interface Verdict {
@@ -51,6 +53,24 @@ export interface MemoryRule {
   message: string;
 }
 
+/** A remembered rule that could not be applied to a command, and why (3.34.1). */
+export interface RuleFault {
+  id: number;
+  subject: string;
+  pattern: string;
+  /** 'invalid' does not compile, 'slow' gave no answer in time, 'budget' was not reached in time. */
+  fault: 'invalid' | 'slow' | 'budget';
+  detail: string;
+}
+
+/** A `GUARD:` line that is not a valid regex, so it enforces nothing (3.34.1). */
+export interface DroppedPattern {
+  id: number;
+  subject: string;
+  pattern: string;
+  detail: string;
+}
+
 // Paths that are safe to delete recursively: scratch space, build output,
 // dependency trees. node_modules, build, dist, .next and .cache count as
 // whole path segments, with or without a trailing slash:
@@ -66,14 +86,29 @@ const DB_CLIENT = /\b(wp\s+db\s+query|wp\s+db\s+cli|mysql\b|mariadb\b|psql\b|sql
 
 // Wrappers whose quoted argument is itself a command that will run somewhere.
 const SSH_INVOCATION = /\bssh\s+(?:-[a-zA-Z]\s*\S*\s+)*(?:\S+@)?[\w.\-]+\s+/g;
-const SHELL_DASH_C = /\b(?:ba|z|da)?sh\s+(?:-[a-zA-Z]+\s+)*-[a-zA-Z]*c[a-zA-Z]*\s+/g;
-const HEREDOC = /<<-?\s*['"]?(\w+)['"]?\n([\s\S]*?)\n\1/g;
+// A shell handed its program with -c. Options may stand in front of the -c:
+// short clusters (-l, -euo pipefail), long options (--login, --norc) and
+// `-o name`. A `--` may end them, and the shell may be spelled bash.exe.
+const SHELL_WRAPPER = String.raw`\b(?:ba|z|da|k|a)?sh(?:\.exe)?\s+(?:(?:[-+][a-zA-Z]*[oO]\s+\w+|--[\w-]+(?:=\S+)?|[-+](?![a-zA-Z]*c)[a-zA-Z]+)\s+)*-[a-zA-Z]*c[a-zA-Z]*`;
+const SHELL_DASH_C = new RegExp(SHELL_WRAPPER + String.raw`\s+(?:--\s+)?`, 'g');
+const HAS_SHELL_DASH_C = new RegExp(SHELL_WRAPPER);
+const EVAL = /(?<![\w.\/-])eval\s+/g;
+// A heredoc. The opening line may go on after the delimiter (`cat <<EOF >
+// notes.md`, `cat <<EOF | bash`), and that rest of the line is shell
+// structure, not data: group 2 holds it, group 3 the body. Not a here-string
+// (`<<<`) and not a shift (`1<<4`).
+const HEREDOC = /(?<!<)<<-?\s*['"]?(\w+)['"]?(?=[ \t|;&><\n])([^\n]*)\n([\s\S]*?)\n\1/g;
+const dropHeredocBodies = (command: string): string =>
+  command.replace(HEREDOC, (_all: string, _word: string, rest: string) => ` ${rest} `);
+// A shell or ssh named as a command word: /bin/bash and ssh count, deploy.sh
+// and ~/.ssh/config do not.
+const SHELL_WORD_ON_LINE = /(?<![\w.-])(?:ssh|(?:ba|z|da|k|a)?sh)(?:\.exe)?(?![\w.-])/;
 
 const MAX_DEPTH = 3;
 
 /** Remove quoted literals and heredoc bodies so rules judge shell structure, not data. */
 export function stripQuoted(command: string): string {
-  let out = command.replace(HEREDOC, ' ');
+  let out = dropHeredocBodies(command);
   out = out.replace(/'[^']*'/g, ' ');
   out = out.replace(/"[^"]*"/g, ' ');
   return out;
@@ -81,10 +116,17 @@ export function stripQuoted(command: string): string {
 
 /** The contents of the quoted string that starts `rest`, or null. */
 function quotedPayload(rest: string): string | null {
+  // $'...' and $"..." are quoted strings too; bash and zsh run their
+  // contents the same way.
+  const dollar = rest[0] === '$' && (rest[1] === "'" || rest[1] === '"');
+  if (dollar) rest = rest.slice(1);
   const q = rest[0];
   if (q !== "'" && q !== '"') return null;
   const end = rest.lastIndexOf(q);
-  return end > 0 ? rest.slice(1, end) : null;
+  if (end <= 0) return null;
+  const body = rest.slice(1, end);
+  // Inside $'...' a backslash escape is the character it names.
+  return dollar && q === "'" ? body.replace(/\\([nt'"\\])/g, (_e: string, c: string) => (c === 'n' ? '\n' : c === 't' ? '\t' : c)) : body;
 }
 
 /**
@@ -100,17 +142,29 @@ export function unwrap(command: string, skeleton: string): Array<{ label: string
       if (p) out.push({ label: 'the remote command run over ssh', payload: p });
     }
   }
-  if (/\b(?:ba|z|da)?sh\s+(?:-[a-zA-Z]+\s+)*-[a-zA-Z]*c/.test(skeleton)) {
+  if (HAS_SHELL_DASH_C.test(skeleton)) {
     for (const m of command.matchAll(SHELL_DASH_C)) {
       const p = quotedPayload(command.slice(m.index! + m[0].length));
       if (p) out.push({ label: 'the command passed to a shell with -c', payload: p });
     }
   }
-  // A heredoc fed to ssh or a shell is executed line by line on arrival.
-  const firstLine = command.split('\n', 1)[0];
-  if (firstLine.includes('<<') && /\b(ssh|bash|sh|zsh|dash)\b/.test(stripQuoted(firstLine))) {
-    for (const m of command.matchAll(HEREDOC)) {
-      out.push({ label: 'the script fed to a shell by heredoc', payload: m[2] });
+  // A heredoc fed to ssh or a shell is executed line by line on arrival. Each
+  // heredoc is judged by its own opening line, wherever in the command that
+  // line stands: `cd /srv` on line one and `ssh host <<EOF` on line two is
+  // still a script fed to a shell, and `cat > deploy.sh <<EOF` only writes a
+  // file.
+  for (const m of command.matchAll(HEREDOC)) {
+    const lineStart = command.lastIndexOf('\n', m.index!) + 1;
+    const openingLine = command.slice(lineStart, m.index!) + ' ' + m[2];
+    if (SHELL_WORD_ON_LINE.test(stripQuoted(openingLine))) {
+      out.push({ label: 'the script fed to a shell by heredoc', payload: m[3] });
+    }
+  }
+  // eval runs its argument as a command.
+  if (/\beval\b/.test(skeleton)) {
+    for (const m of command.matchAll(EVAL)) {
+      const p = quotedPayload(command.slice(m.index! + m[0].length));
+      if (p) out.push({ label: 'the command passed to eval', payload: p });
     }
   }
   return out;
@@ -147,7 +201,7 @@ const LIVE_IN_DOUBLE_QUOTES = /\$\([^()]*\)|`[^`]*`|\$\{?\w+\}?/g;
  * are read as one, and a trailing `# comment` is not an argument.
  */
 function argSkeleton(command: string): string {
-  let out = command.replace(HEREDOC, ' ').replace(/\\\r?\n/g, ' ');
+  let out = dropHeredocBodies(command).replace(/\\\r?\n/g, ' ');
   out = out.replace(/'([^']*)'/g, (quoted: string, body: string) => (SINGLE_WORD.test(body) ? quoted : OPAQUE));
   out = out.replace(/"([^"]*)"/g, (quoted: string, body: string) => {
     if (SINGLE_WORD_WITH_VARIABLES.test(body)) return quoted;
@@ -160,6 +214,31 @@ function argSkeleton(command: string): string {
 }
 
 const unquote = (s: string): string => s.replace(/['"]/g, '');
+
+const RUNS_IN_DOUBLE_QUOTES = /\$\([^()]*\)|`[^`]*`/g;
+
+/**
+ * The command as a remembered rule also has to see it (3.34.1). The shell
+ * removes quotes before it runs anything, so `npm "publish"`, `npm 'pub'lish`
+ * and `npm pub""lish` are all `npm publish`. Here:
+ *  - a quoted single word is the word itself, and an empty pair of quotes is
+ *    nothing;
+ *  - a $(...) or a backtick substitution inside a longer double-quoted string
+ *    still runs, so it is lifted out;
+ *  - every other quoted string and every heredoc body is still data, so
+ *    `git commit -m "do not npm publish yet"` stays silent.
+ * A remembered pattern is tried against this and against the plain skeleton.
+ */
+function wordView(command: string): string {
+  let out = dropHeredocBodies(command).replace(/\\\r?\n/g, ' ');
+  out = out.replace(/'([^']*)'/g, (_quoted: string, body: string) => (body === '' || SINGLE_WORD.test(body) ? body : ' '));
+  out = out.replace(/"([^"]*)"/g, (_quoted: string, body: string) => {
+    if (body === '' || SINGLE_WORD_WITH_VARIABLES.test(body)) return body;
+    const runs = body.match(RUNS_IN_DOUBLE_QUOTES);
+    return runs ? ` ${runs.join(' ')} ` : ' ';
+  });
+  return out;
+}
 
 // Where a command name can stand: at the start, after ; & | ( ) { } or a
 // newline, after $( or a backtick, behind a wrapper that runs its arguments,
@@ -500,23 +579,96 @@ function staticRules(command: string, skeleton: string): Verdict | null {
   return null;
 }
 
-function memoryRules(skeleton: string, rules: MemoryRule[]): Verdict | null {
+// A `GUARD:` pattern is the author's own regex, and JavaScript gives a regex
+// no deadline: one that backtracks without end would hold the hook until it
+// is killed, and a killed hook lets the command through unjudged and
+// unlogged. So remembered patterns run inside a vm call that can be
+// interrupted (3.34.1): all of them together first, and one at a time only
+// when that pass runs out of time, to find the slow one. A slow pattern is
+// set aside for the rest of the command and named in `faults`; every other
+// rule still judges. Failing open on one rule is the first design rule
+// applied to that rule alone.
+const RULES_BUDGET_MS = 250; // every remembered pattern against one command, together
+const ONE_RULE_BUDGET_MS = 100; // one pattern, when the pass above ran out of time
+const ALL_RULES_BUDGET_MS = 1500; // everything, wrapped payloads included
+const FIRST_MATCH = new Script(
+  '(() => { for (let i = 0; i < res.length; i++) for (const t of texts) if (res[i].test(t)) return i; return -1; })()'
+);
+let sandbox: Context | null = null;
+
+/** The index of the first pattern that matches any of `texts`, or -1. Throws when `ms` runs out. */
+function firstMatch(res: RegExp[], texts: string[], ms: number): number {
+  sandbox ??= createContext(Object.create(null));
+  sandbox.res = res;
+  sandbox.texts = texts;
+  return FIRST_MATCH.runInContext(sandbox, { timeout: ms }) as number;
+}
+
+/** What one call to decide() carries through its wrapped payloads. */
+interface RuleRun {
+  deadline: number;
+  /** Patterns already found invalid or slow for this command. */
+  skip: Set<string>;
+  faults: RuleFault[];
+}
+
+function memoryRules(views: string[], rules: MemoryRule[], run: RuleRun): Verdict | null {
+  const live: MemoryRule[] = [];
+  const res: RegExp[] = [];
   for (const r of rules) {
-    let re: RegExp;
+    if (run.skip.has(r.pattern)) continue;
     try {
-      re = new RegExp(r.pattern, 'i');
-    } catch {
-      continue;
+      res.push(new RegExp(r.pattern, 'i'));
+      live.push(r);
+    } catch (err) {
+      run.skip.add(r.pattern);
+      run.faults.push({ id: r.id, subject: r.subject, pattern: r.pattern, fault: 'invalid', detail: err instanceof Error ? err.message : String(err) });
     }
-    if (re.test(skeleton)) {
-      const label = r.subject ? ` (${r.subject})` : '';
-      return {
-        decision: 'deny',
-        rule: `memory:${r.id}`,
-        reason:
-          `Blocked by a rule this project remembers${label}: ${r.message} ` +
-          'If this is intended, run it yourself, or remove the rule with delete_rule.',
-      };
+  }
+  if (live.length === 0) return null;
+
+  let hit = -1;
+  try {
+    hit = firstMatch(res, views, RULES_BUDGET_MS);
+  } catch {
+    for (let i = 0; i < live.length && hit < 0; i++) {
+      if (Date.now() > run.deadline) {
+        run.faults.push({ id: 0, subject: '', pattern: '', fault: 'budget', detail: `${live.length - i} remembered rule(s) not checked for this command` });
+        break;
+      }
+      try {
+        if (firstMatch([res[i]], views, ONE_RULE_BUDGET_MS) === 0) hit = i;
+      } catch {
+        run.skip.add(live[i].pattern);
+        run.faults.push({ id: live[i].id, subject: live[i].subject, pattern: live[i].pattern, fault: 'slow', detail: `no answer in ${ONE_RULE_BUDGET_MS} ms, skipped` });
+      }
+    }
+  }
+  if (hit < 0) return null;
+
+  const r = live[hit];
+  const label = r.subject ? ` (${r.subject})` : '';
+  return {
+    decision: 'deny',
+    rule: `memory:${r.id}`,
+    reason:
+      `Blocked by a rule this project remembers${label}: ${r.message} ` +
+      'If this is intended, run it yourself, or remove the rule with delete_rule.',
+  };
+}
+
+function judge(command: string, rules: MemoryRule[], depth: number, run: RuleRun): Verdict | null {
+  const skeleton = stripQuoted(command);
+
+  const v = staticRules(command, skeleton) || (rules.length ? memoryRules([skeleton, wordView(command)], rules, run) : null);
+  if (v) return v;
+
+  if (depth < MAX_DEPTH) {
+    for (const { label, payload } of unwrap(command, skeleton)) {
+      const inner = judge(payload, rules, depth + 1, run);
+      if (inner) {
+        return { ...inner, reason: `Inside ${label}: ${inner.reason}` };
+      }
     }
   }
   return null;
@@ -525,23 +677,12 @@ function memoryRules(skeleton: string, rules: MemoryRule[]): Verdict | null {
 /**
  * Decide whether a command may run unattended. Returns null to stay silent
  * and allow. `rules` are the remembered rules for this project, already
- * compiled by compileMemoryRules and cached locally.
+ * compiled by compileMemoryRules and cached locally. A remembered rule that
+ * could not be applied (its pattern does not compile, or gave no answer in
+ * time) is appended to `faults` so the caller can log it.
  */
-export function decide(command: string, rules: MemoryRule[] = [], depth = 0): Verdict | null {
-  const skeleton = stripQuoted(command);
-
-  const v = staticRules(command, skeleton) || memoryRules(skeleton, rules);
-  if (v) return v;
-
-  if (depth < MAX_DEPTH) {
-    for (const { label, payload } of unwrap(command, skeleton)) {
-      const inner = decide(payload, rules, depth + 1);
-      if (inner) {
-        return { ...inner, reason: `Inside ${label}: ${inner.reason}` };
-      }
-    }
-  }
-  return null;
+export function decide(command: string, rules: MemoryRule[] = [], depth = 0, faults: RuleFault[] = []): Verdict | null {
+  return judge(command, rules, depth, { deadline: Date.now() + ALL_RULES_BUDGET_MS, skip: new Set(), faults });
 }
 
 // ── Rules from memory ─────────────────────────────────────────
@@ -586,8 +727,11 @@ function firstSentence(text: string): string {
  *
  * Only memories whose memory_type is 'rule' are considered; ordinary
  * memories describe history and are not instructions.
+ *
+ * A `GUARD:` line that is not a valid regex enforces nothing. It is appended
+ * to `dropped` so the caller can say which rule it belongs to.
  */
-export function compileMemoryRules(memories: Array<Record<string, unknown>>): MemoryRule[] {
+export function compileMemoryRules(memories: Array<Record<string, unknown>>, dropped: DroppedPattern[] = []): MemoryRule[] {
   const out: MemoryRule[] = [];
   const seen = new Set<string>();
   for (const m of memories) {
@@ -614,7 +758,8 @@ export function compileMemoryRules(memories: Array<Record<string, unknown>>): Me
       }
       try {
         new RegExp(pattern, 'i');
-      } catch {
+      } catch (err) {
+        dropped.push({ id, subject, pattern, detail: err instanceof Error ? err.message : String(err) });
         continue;
       }
       explicitLines++;
