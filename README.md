@@ -20,6 +20,8 @@ Every rogue-Ai story is the same story: an Ai acted, and nothing stood between t
 
 ### Maintenance Release: Guard, Shell Commands, Hybrid Sync, Retries (v3.34.1)
 
+Fixes in the guard, in the commands the package runs, in hybrid sync, in retries and in the scrubber. Upgrade if you use the hooks on Windows: a `git.cmd` in a project folder could be run in place of git.
+
 - **Guard.** A saved rule now reads a quoted single word as the word, so `npm "publish"` matches a rule about `npm publish`. A command handed to a shell is judged in more of its spellings: `bash --login -c`, `bash -euo pipefail -c`, `bash.exe -c`, `ksh -c`, a `$'...'` string, `eval '...'`, and a heredoc that feeds a shell on any line. A heredoc that only writes a file (`cat <<'EOF' > notes.md`) is no longer read as commands. A saved pattern that never finishes is set aside for that command and named in the log, and `guard sync` names a `GUARD:` line that is not a valid regex. The rule cache is replaced whole when it is rewritten.
 - **Commands the package runs.** Git is started without a shell, with its arguments passed one by one, and on Windows a `git.cmd`, `git.bat` or `git.exe` in the project folder is no longer picked up in place of git. `migrate gate --since` and the saved state behind `get_file_changes` are checked before they reach git, and `setup` accepts only a key shaped like a key.
 - **Hybrid mode.** A memory saved while the cloud was unreachable was pushed later in its locally encrypted form, so the cloud copy could not be read. The push now sends the text.
