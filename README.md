@@ -595,6 +595,28 @@ Build your own integrations with the CogmemAi API:
 - **JavaScript/TypeScript:** `npm install cogmemai-sdk`, [npm](https://www.npmjs.com/package/cogmemai-sdk) · [GitHub](https://github.com/hifriendbot/cogmemai-sdk)
 - **Python:** `pip install cogmemai`, [PyPI](https://pypi.org/project/cogmemai/) · [GitHub](https://github.com/hifriendbot/cogmemai-python)
 
+## Ai Wearables
+
+Building glasses, a pin, a pendant or a watch? CogmemAi gives it a memory, free to start. Your device or its companion app sends what it hears as text. CogmemAi keeps the commitments, appointments, people and preferences, drops the small talk, and answers when the wearer asks.
+
+```bash
+# 1. Send what the device heard
+curl -X POST https://hifriendbot.com/wp-json/hifriendbot/v1/cogmemai/wearable/ingest \
+  -H "Authorization: Bearer cm_your_api_key_here" -H "Content-Type: application/json" \
+  -d '{"device_id": "glasses-0042", "wearer_only": true, "segments": [{"speaker": "wearer", "text": "Dentist with Dr. Okafor is Thursday at 2:30."}]}'
+
+# 2. When the wearer asks, recall the answer
+curl -X POST https://hifriendbot.com/wp-json/hifriendbot/v1/cogmemai/recall \
+  -H "Authorization: Bearer cm_your_api_key_here" -H "Content-Type: application/json" \
+  -d '{"query": "when is my dentist appointment", "project_id": "wearable-glasses-0042", "scope": "project", "limit": 3}'
+```
+
+- **Free plan:** 500 memories, 500 extractions a month and 5 projects, no card required. Each device uses one project, and each request uses 1 to 3 extractions depending on its length.
+- **Where it runs:** in the cloud. The device or its app needs an internet connection; nothing is installed on the wearable.
+- **Bystanders:** set `wearer_only` to `true` and speech from other people is dropped before processing.
+
+Full guide: [Memory for Ai Wearables](https://hifriendbot.com/memory-for-wearables/) · [API reference](https://hifriendbot.com/developer/api/)
+
 ## Memory Types
 
 Memories are categorized for better organization and retrieval:
