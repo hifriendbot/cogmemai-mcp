@@ -24,15 +24,12 @@
           "name": "COGMEMAI_API_KEY"
         }
       ]
-    },
+    }
+  ],
+  "remotes": [
     {
-      "registryType": "npm",
-      "identifier": "cogmemai-mcp",
-      "version": "3.34.1",
-      "transport": {
-        "type": "streamable-http",
-        "url": "https://hifriendbot.com/mcp/"
-      }
+      "type": "streamable-http",
+      "url": "https://hifriendbot.com/mcp/"
     }
   ]
 }
