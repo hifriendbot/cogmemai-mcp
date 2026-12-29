@@ -103,7 +103,7 @@ export function projectIdFor(cwd: string): string {
   }
 }
 
-function safeName(s: string): string {
+export function safeName(s: string): string {
   return s.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 80);
 }
 

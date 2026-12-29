@@ -19,6 +19,12 @@ Every rogue-Ai story is the same story: an Ai acted, and nothing stood between t
 
 ## What's New in v3
 
+### Profiles, a Recall Test and a Never-Store List (v3.35.0)
+
+- **Profiles.** `npx cogmemai-mcp profile use coding` adds eight short rules to the project in the current folder: what to remember, what not to save, when to look things up, and when to ask first. `setup` offers it at the end when you run it in a project folder, and the default answer is no. See [Profiles](#profiles).
+- **Recall test.** `profile test questions.json` asks your own questions and reports whether the memory you expect comes back first, or in the top 5.
+- **Never-store list.** The account owner can list words and phrases on the dashboard. CogmemAi will not save a new memory that contains one of them, with the exceptions listed under [Never-store list](#never-store-list).
+
 ### Setup Files Your README Under Its Project (v3.34.2)
 
 When `setup` offers to load your README or CLAUDE.md, the memories it makes are now saved under the project in that folder, so they load in the sessions you open there. `import_memories` works again in cloud mode, and importing a backup from the dashboard puts each memory back in the project it came from.
@@ -301,6 +307,9 @@ npx cogmemai-mcp guard shell-remove    # Undo shell-install
 npx cogmemai-mcp rules list            # Rule packs you can install (v3.30+)
 npx cogmemai-mcp rules show devsecops  # Read a pack before installing it
 npx cogmemai-mcp rules install devsecops [--global] [--intent] [--dry-run]
+npx cogmemai-mcp profile show coding   # Read a starter profile (v3.35+)
+npx cogmemai-mcp profile use coding [--intent] [--dry-run]   # Add it to the project in this folder
+npx cogmemai-mcp profile test questions.json [--min 80] [--json]   # Does recall find the answers you expect?
 npx cogmemai-mcp voice learn <files...> [--name "..."] [--project] [--dry-run]   # Learn your writing voice (v3.33+)
 npx cogmemai-mcp voice check <file|->  [--min 80] [--project]   # Does this draft sound like you?
 npx cogmemai-mcp voice show            # The profile, its rules and the measurements
@@ -351,6 +360,44 @@ A rule pack is a set of rules written to be installed together. The first pack, 
 Every rule carries explicit `GUARD:` patterns where a shell shape exists, so the pre-run guard enforces them with no model call, and `GUARD: off` where only prose applies, so nothing is guessed. Install with `npx cogmemai-mcp rules install devsecops`, read first with `rules show devsecops`, scope to all projects with `--global`, and add `--intent` to install the matching intent document (purpose, nine invariants, out of scope, definition of done) when the project has none. The pack is a starting point: edit, delete or add rules afterward the same way as any memory.
 
 Five packs ship today: `devsecops` (40 rules), `aws` (20), `azure` (18), `gcp` (17) and `migrate` (16). `cogmemai-mcp rules list` shows them. The cloud packs enforce each provider's own CLI shapes (`aws iam create-access-key`, `az role assignment create --role Owner`, `gcloud projects add-iam-policy-binding --role roles/owner`, world-open security group, NSG and firewall rules, public buckets, public databases, disabled audit logging, deleted budgets and backups) and the migrate pack enforces the process of moving workloads. Install the target cloud's pack plus migrate by hand, or let `migrate assess` do it.
+
+## Profiles
+
+A profile is a small set of rules for one kind of work, a starting point for what your Ai should remember. One ships today: `coding`, with eight rules.
+
+```bash
+npx cogmemai-mcp profile list
+npx cogmemai-mcp profile show coding            # read the rules first
+npx cogmemai-mcp profile use coding --dry-run   # see what would be added
+npx cogmemai-mcp profile use coding             # add them to the project in this folder
+npx cogmemai-mcp profile test questions.json    # test recall with your own questions
+```
+
+`use` saves the rules as ordinary rule memories, so every new session in that project loads them, and you can edit or delete them one by one. Rules that are already there are skipped. `--intent` also adds a short [intent](#intent) document when the project has none. Profiles need cloud or hybrid mode.
+
+Where the [guard](#guard) is installed, two of the rules are also checked on shell commands before they run. One stops a commit that skips its checks (`--no-verify`). The other stops a `git add` or `git commit` command that names a real `.env` file: `.env`, `.env.local`, or one for a live environment such as `.env.production`. `.env.example` stays allowed. It does not see a file that `git add .` picks up, so keep `.env` in `.gitignore`. If your project commits `.env.production` on purpose, edit or delete the rule `coding_secrets_stay_out`.
+
+To undo, delete the rules whose names start with `coding_`, with the `delete_rule` tool or on the dashboard. Deleted rules stay in the trash for 30 days, and `restore_memory` brings them back. An intent document added with `--intent` stays until you change it with `set_intent` or remove it with `delete_memory`. When the same rule is in three or more projects, the server makes it global, so it then applies to every project.
+
+### Recall test
+
+Write down questions whose answers should be in memory, and what the right memory contains:
+
+```json
+[
+  { "question": "Why did we choose this database?", "expect": "row level security" },
+  { "question": "What broke the last deploy?", "expect": ["missing index", "lock timeout"] },
+  { "question": "How do we name migrations?", "expect_id": 12345 }
+]
+```
+
+`expect` is a phrase, or a list where any one counts. `expect_id` is the id of the memory. The test asks each question as a normal recall for the current project and reports how many were found first, how many were in the top 5, and which ones were missed. Run it again with the same questions and it shows what changed. `--min 80` exits with status 1 when fewer than 80 percent are in the top 5, `--json` prints one JSON object, and `profile test --example` prints a sample file.
+
+A file holds up to 100 questions, and each question uses one recall from your plan's monthly allowance. The server also limits requests per minute. When a long test reaches that limit it waits about a minute and goes on; with `--json` it waits without a message. Other CogmemAi sessions on your network can share that limit. Only scores, a hash of the questions and pass or fail per question are kept in `~/.cogmemai`, never the text of the questions. The test measures recall. Memories shared by a team are not counted.
+
+### Never-store list
+
+The account owner can keep a list of words and phrases on the [dashboard](https://hifriendbot.com/developer/); it cannot be read or changed with an API key. CogmemAi will not save a new cloud memory that contains one of them as whole words, but it does not remove memories that are already saved, and it does not cover a local database (hybrid mode keeps the copy on your computer). It does not cover Wearables, Cat, identity projects, Unforget, Sam or Back Of Photo, and session summaries are still saved with the words taken out. The list decides what is saved, not what is sent: session text still goes to the server to be read for memories.
 
 ## Migrate
 

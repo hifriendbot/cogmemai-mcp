@@ -19,6 +19,7 @@ import { applyRecallBudget, resolveRecallBudget, trimRelatedPreview } from './re
 import { recordWrite } from './recent-writes.js';
 import { checkVoice } from './voice.js';
 import { scrub } from './scrub.js';
+import { notSaved } from './save-result.js';
 
 const MEMORY_TYPES = [
   'identity',
@@ -352,7 +353,7 @@ export function registerTools(server: McpServer, storage: StorageBackend): void 
         // rather than accidentally asserting something was checked.
         if (verified !== undefined) body.verified = verified;
         const result = await storage.saveMemory(body);
-        resetDebt();
+        if (!notSaved(result)) resetDebt();
         return wrapResult(annotateMergeSuggestion(noteWrite(result)));
       } catch (error) {
         return wrapError(error);
@@ -412,7 +413,7 @@ export function registerTools(server: McpServer, storage: StorageBackend): void 
         };
         if (tags && tags.length > 0) body.tags = tags;
         const result = await storage.saveMemory(body);
-        resetDebt();
+        if (!notSaved(result)) resetDebt();
         return wrapResult(annotateMergeSuggestion(noteWrite(result)));
       } catch (error) {
         return wrapError(error);
@@ -525,7 +526,7 @@ export function registerTools(server: McpServer, storage: StorageBackend): void 
           updated_at?: string;
           error?: string;
         };
-        if (result && !result.error && !remoteMode) {
+        if (result && !result.error && !notSaved(result) && !remoteMode) {
           // The hooks read a local copy; refresh it now so the guard enforces
           // the new invariants this session rather than the next.
           writeIntentCache(projectId, content, Number(result.memory_id) || 0, String(result.updated_at || ''));
@@ -538,7 +539,7 @@ export function registerTools(server: McpServer, storage: StorageBackend): void 
             changed_by,
           });
         }
-        resetDebt();
+        if (!notSaved(result)) resetDebt();
         return wrapResult(result, true);
       } catch (error) {
         return wrapError(error);
@@ -1343,7 +1344,7 @@ export function registerTools(server: McpServer, storage: StorageBackend): void 
           summary: scrub(summary),
           project_id: projectId,
         });
-        resetDebt();
+        if (!notSaved(result)) resetDebt();
         return wrapResult(result, true);
       } catch (error) {
         return wrapError(error);
@@ -1571,7 +1572,7 @@ export function registerTools(server: McpServer, storage: StorageBackend): void 
           project_id: projectId,
           tags: [`priority-${priority}`, `status-${status}`],
         });
-        resetDebt();
+        if (!notSaved(result)) resetDebt();
         return wrapResult(annotateMergeSuggestion(noteWrite(result)));
       } catch (error) {
         return wrapError(error);
@@ -1785,7 +1786,7 @@ export function registerTools(server: McpServer, storage: StorageBackend): void 
           project_id: projectId,
           tags: ['correction'],
         });
-        resetDebt();
+        if (!notSaved(result)) resetDebt();
         return wrapResult(annotateMergeSuggestion(noteWrite(result)));
       } catch (error) {
         return wrapError(error);

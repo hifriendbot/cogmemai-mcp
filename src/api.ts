@@ -206,6 +206,22 @@ async function safeParseJson(res: Response, url: string): Promise<unknown> {
 }
 
 /**
+ * An answer that was not ok. `message` is what callers have always been given. `detail` is the
+ * server's own words, also when they came in `message` instead of `error` (3.35.0).
+ */
+export class ApiError extends Error {
+  readonly status: number;
+  readonly detail: string;
+
+  constructor(status: number, data: unknown) {
+    const { error, message } = data as { error?: string; message?: unknown };
+    super(error || `HTTP ${status}`);
+    this.status = status;
+    this.detail = error || (typeof message === 'string' && message) || this.message;
+  }
+}
+
+/**
  * Make an authenticated API request to the CogmemAi backend.
  *
  * `retry` says how far the request may be repeated (see RetryMode). Left out,
@@ -256,9 +272,7 @@ export async function api(
         if (res.status === 402) {
           throw new Error(format402Error(data));
         }
-        const error =
-          (data as { error?: string }).error || `HTTP ${res.status}`;
-        throw new Error(error);
+        throw new ApiError(res.status, data);
       }
       return data;
     }
@@ -272,8 +286,7 @@ export async function api(
     if (res.status === 402) {
       throw new Error(format402Error(data));
     }
-    const error = (data as { error?: string }).error || `HTTP ${res.status}`;
-    throw new Error(error);
+    throw new ApiError(res.status, data);
   }
 
   return data;

@@ -14,6 +14,7 @@ import { VERSION, STORAGE_MODE } from './config.js';
 import { runSetup, runVerify, showHelp, runHookPrecompact, runHookContextReload, runHookStop, runHookPostToolUse, runHookPostToolUseEdit, runHookSessionStart } from './cli.js';
 import { runHookPreToolUse, runHookGuardReview, runGuardCli, resolveKey } from './guard-hooks.js';
 import { runRulesCli } from './packs.js';
+import { runProfileCli } from './profiles.js';
 import { runMigrateCli } from './migrate.js';
 import { runVoiceCli } from './voice.js';
 
@@ -64,6 +65,11 @@ if (subcommand === 'setup') {
   runRulesCli(process.argv.slice(3), resolveKey).catch((err) => {
     console.error('Rules failed:', err.message || err);
     process.exit(1);
+  });
+} else if (subcommand === 'profile') {
+  runProfileCli(process.argv.slice(3), resolveKey).catch((err) => {
+    console.error('Profile failed:', err.message || err);
+    process.exitCode = 1;
   });
 } else if (subcommand === 'migrate') {
   runMigrateCli(process.argv.slice(3), resolveKey).catch((err) => {

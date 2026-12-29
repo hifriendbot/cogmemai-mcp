@@ -19,6 +19,7 @@ import { API_BASE, VERSION, FLAG_DIR, SESSION_EXPIRY_SECONDS, COMPACTION_FLAG_MA
 import { syncGuardRules, installGuardHooks } from './guard-hooks.js';
 import { scrub, scrubClip, scrubDeep } from './scrub.js';
 import { captureAllowed, cloudAllowed, serverEnv } from './privacy.js';
+import { applyProfile, countRules, describeInstall, findProfile, hasProfile } from './profiles.js';
 
 // Helper: read session_id from stdin hook input.
 // `prompt` is populated for UserPromptSubmit hooks (Claude Code passes the
@@ -587,6 +588,11 @@ export async function runSetup(providedKey?: string): Promise<void> {
   log(`  ${DIM}Dashboard: https://hifriendbot.com/developer/${RESET}`);
   log(`  ${DIM}Docs: https://hifriendbot.com/developer/#docs${RESET}`);
   logTotalRecallHint();
+  log('');
+
+  // Last, after everything setup does: an optional question must never take the
+  // answer someone typed ahead for an earlier one.
+  await offerProfile({ apiKey, cwd: process.cwd() });
   log('');
 }
 
@@ -2255,6 +2261,78 @@ function saveGitSnapshotForHook(cwd: string): void {
   }
 }
 
+// ── Starter Profile ──────────────────────────────────────────
+
+const PROJECT_FILE = /^(?:\.git|package\.json|pyproject\.toml|composer\.json|cargo\.toml|go\.mod|pom\.xml|build\.gradle|gemfile|readme(?:\.\w+)?|.+\.(?:sln|csproj))$/i;
+
+/** True when the folder holds something a project has at its top, and is not the home folder. */
+function looksLikeProject(cwd: string, home: string): boolean {
+  if (realpathSync.native(cwd) === realpathSync.native(home)) return false;
+  return readdirSync(cwd).some((name) => PROJECT_FILE.test(name));
+}
+
+/** Ask once. End of input counts as an empty answer; Ctrl+C still ends setup. */
+async function promptOnce(question: string): Promise<string> {
+  const rl = createInterface({ input: process.stdin, output: process.stdout });
+  return new Promise((resolve) => {
+    rl.on('close', () => resolve(''));
+    rl.on('SIGINT', () => process.exit(130));
+    rl.question(question, (answer) => {
+      resolve(answer);
+      rl.close();
+    });
+  });
+}
+
+export interface ProfileOffer {
+  apiKey: string;
+  cwd: string;
+  /** The three below are for the tests. */
+  isTTY?: boolean;
+  home?: string;
+  ask?: (question: string) => Promise<string>;
+}
+
+/**
+ * Setup's one optional question: add the coding profile to the project in this
+ * folder? The answer is no unless the person types yes. Returns true when the
+ * question was shown. Never throws:
+ * whatever goes wrong here, setup carries on.
+ */
+export async function offerProfile(opt: ProfileOffer): Promise<boolean> {
+  const later = `Add the coding profile to a project later: run ${CYAN}npx cogmemai-mcp profile use coding${RESET} in its folder.`;
+  let asked = false;
+  try {
+    const profile = findProfile('coding');
+    const canAsk = (opt.isTTY ?? !!process.stdin.isTTY) && looksLikeProject(opt.cwd, opt.home ?? homedir());
+    if (!profile || !canAsk) {
+      log('');
+      log(`  ${later}`);
+      return false;
+    }
+    if (await hasProfile(profile, opt.apiKey, opt.cwd)) return false;
+
+    asked = true;
+    log('');
+    log(`  ${BOLD}Optional:${RESET} Starter profile`);
+    log(`  ${DIM}${countRules(profile.rules.length)} for coding: what to remember, what not to save, when to ask first.${RESET}`);
+    log(`  ${DIM}Project: ${detectProjectIdForHook(opt.cwd)}. Read them with: npx cogmemai-mcp profile show coding${RESET}`);
+    const answer = await (opt.ask ?? promptOnce)(`  Add the coding profile to this project? (y/N): `);
+    if (!/^y(?:es)?$/i.test(answer.trim())) {
+      log(`  Skipped. ${later}`);
+      return true;
+    }
+    const result = await applyProfile(profile, { apiKey: opt.apiKey, cwd: opt.cwd });
+    for (const f of result.failed) warn(`${f.subject}: ${f.error}`);
+    for (const line of describeInstall(profile, result)) log(`  ${line}`);
+  } catch (err: any) {
+    log('');
+    if (asked) warn(`The profile could not be added: ${err?.message || 'unknown error'}`);
+    log(`  ${later}`);
+  }
+  return asked;
+}
+
 // ── Auto-Ingest Documents ────────────────────────────────────
 
 async function offerDocumentIngest(apiKey: string): Promise<void> {
@@ -2563,6 +2641,13 @@ export function showHelp(): void {
   log(`    cogmemai-mcp rules install <pack> [--global] [--intent] [--dry-run]`);
   log(`    cogmemai-mcp migrate assess --target aws|azure|gcp   Inventory the repo, write the migration scope as intent, plan + risks, install packs`);
   log(`    cogmemai-mcp migrate gate "<phase>"   Review a migration phase against the scope (passes at coverage 80, no violations)`);
+  log('');
+  log(`  ${BOLD}Profiles (v3.35+):${RESET}`);
+  log(`    cogmemai-mcp profile list        Starter sets of rules for one kind of work (coding)`);
+  log(`    cogmemai-mcp profile show <id>   Read a profile before adding it`);
+  log(`    cogmemai-mcp profile use <id> [--intent] [--dry-run]   Add it to the project in this folder`);
+  log(`    cogmemai-mcp profile test <questions.json> [--min <percent>] [--json]   See whether recall finds the answers you expect`);
+  log(`    cogmemai-mcp profile test --example   Print a sample questions file`);
   log('');
   log(`  ${BOLD}Voice (v3.33+):${RESET}`);
   log(`    cogmemai-mcp voice learn <files...> [--name "..."] [--project] [--dry-run]   Learn your writing voice from your own writing; every Ai then writes like you`);

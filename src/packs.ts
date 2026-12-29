@@ -16,6 +16,7 @@ import { CloudStorage } from './storage-cloud.js';
 import { syncGuardRules, projectIdFor } from './guard-hooks.js';
 import { API_BASE, VERSION, HOOK_FETCH_TIMEOUT_MS } from './config.js';
 import { CLOUD_PACKS } from './packs-cloud.js';
+import { notSaved } from './save-result.js';
 
 export interface PackRule {
   subject: string;
@@ -419,7 +420,8 @@ export function validatePack(pack: RulePack): string[] {
   return problems;
 }
 
-async function fetchRuleSubjects(apiKey: string, params: Record<string, string>): Promise<Set<string>> {
+/** The subjects of the rules the server lists for `params` (at most 100). Throws when the request fails. */
+export async function fetchRuleSubjects(apiKey: string, params: Record<string, string>): Promise<Set<string>> {
   const qs = new URLSearchParams({ memory_type: 'rule', limit: '100', ...params }).toString();
   const controller = new AbortController();
   const t = setTimeout(() => controller.abort(), HOOK_FETCH_TIMEOUT_MS);
@@ -444,6 +446,11 @@ export interface InstallOptions {
   global?: boolean;
   withIntent?: boolean;
   dryRun?: boolean;
+  /**
+   * A tag every rule of the pack carries. When given, the rules with this tag are looked up as
+   * well: the plain list stops at 100 rules, and one it missed would be saved over.
+   */
+  tag?: string;
   log?: (line: string) => void;
 }
 
@@ -453,6 +460,8 @@ export interface InstallResult {
   installed: string[];
   skipped: string[];
   failed: Array<{ subject: string; error: string }>;
+  /** Installed rules the server made global because three or more projects now have them. */
+  promoted: string[];
   intent: 'installed' | 'kept' | 'skipped' | 'failed';
 }
 
@@ -461,9 +470,11 @@ export async function installPack(pack: RulePack, opt: InstallOptions): Promise<
   const log = opt.log || (() => {});
   const scope: 'global' | 'project' = opt.global ? 'global' : 'project';
   const projectId = projectIdFor(opt.cwd);
-  const result: InstallResult = { projectId, scope, installed: [], skipped: [], failed: [], intent: 'skipped' };
+  const result: InstallResult = { projectId, scope, installed: [], skipped: [], failed: [], promoted: [], intent: 'skipped' };
 
-  const existing = await fetchRuleSubjects(opt.apiKey, scope === 'global' ? { scope: 'global' } : { project_id: projectId });
+  const where: Record<string, string> = scope === 'global' ? { scope: 'global' } : { project_id: projectId };
+  const existing = await fetchRuleSubjects(opt.apiKey, where);
+  if (opt.tag) for (const s of await fetchRuleSubjects(opt.apiKey, { ...where, tag: opt.tag })) existing.add(s);
   const storage = new CloudStorage(opt.apiKey);
 
   for (const r of pack.rules) {
@@ -476,7 +487,7 @@ export async function installPack(pack: RulePack, opt: InstallOptions): Promise<
       continue;
     }
     try {
-      await storage.saveMemory({
+      const saved = await storage.saveMemory({
         content: r.content,
         memory_type: 'rule',
         category: r.category,
@@ -486,6 +497,9 @@ export async function installPack(pack: RulePack, opt: InstallOptions): Promise<
         project_id: projectId,
         tags: r.tags.slice(0, 5),
       });
+      const refused = notSaved(saved);
+      if (refused) throw new Error(refused);
+      if ((saved as { auto_promoted?: unknown } | null)?.auto_promoted) result.promoted.push(r.subject);
       result.installed.push(r.subject);
       log(`  + ${r.subject}`);
     } catch (e) {
@@ -502,7 +516,8 @@ export async function installPack(pack: RulePack, opt: InstallOptions): Promise<
       } else if (opt.dryRun) {
         result.intent = 'installed';
       } else {
-        await storage.setIntent({ project_id: projectId, content: pack.intent, changed_by: 'user' });
+        const refused = notSaved(await storage.setIntent({ project_id: projectId, content: pack.intent, changed_by: 'user' }));
+        if (refused) throw new Error(refused);
         result.intent = 'installed';
       }
     } catch (e) {

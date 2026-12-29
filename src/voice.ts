@@ -30,6 +30,7 @@ import { projectIdFor, syncGuardRules } from './guard-hooks.js';
 import { gatewayChat, tidy } from './migrate.js';
 import { FLAG_DIR, VERSION } from './config.js';
 import { scrubClip } from './scrub.js';
+import { notSaved } from './save-result.js';
 
 // ── Reading ───────────────────────────────────────────────────
 
@@ -747,7 +748,8 @@ export async function learn(opt: LearnOptions): Promise<LearnResult> {
   let stored = 0;
   const save = async (body: Record<string, unknown>) => {
     try {
-      await storage.saveMemory({ scope, project_id: projectId, ...body });
+      const refused = notSaved(await storage.saveMemory({ scope, project_id: projectId, ...body }));
+      if (refused) throw new Error(refused);
       stored++;
     } catch (e) {
       log(`  ! ${body.subject}: ${(e as Error).message}`);

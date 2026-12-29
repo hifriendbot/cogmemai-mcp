@@ -4,6 +4,10 @@
  * Writes: Local first (fast, guaranteed) → cloud in parallel.
  * Reads: Cloud first (semantic search) → local fallback on network error.
  * Sync: Lazy push of unsynced records at session start/end.
+ *
+ * The account owner's never-store list covers the cloud copy only (3.35.0). When
+ * the server refuses a save, the row already written here stays on this computer.
+ * It keeps synced = 1 with no cloud_id, so it is never queued and never sent again.
  */
 
 import type { StorageBackend } from './storage.js';
@@ -12,6 +16,7 @@ import { CloudStorage } from './storage-cloud.js';
 import { LocalStorage } from './storage-local.js';
 import { getDb } from './local-db.js';
 import { tryDecrypt } from './encryption.js';
+import { refusedUpdate } from './save-result.js';
 
 export class HybridStorage implements StorageBackend {
   readonly mode: StorageMode = 'hybrid';
@@ -32,7 +37,8 @@ export class HybridStorage implements StorageBackend {
 
     // Cloud in background — don't block on failure
     this.cloud.saveMemory(body).then(cloudResult => {
-      // Link local record to cloud ID for sync tracking
+      // Link local record to cloud ID for sync tracking. A refused save has no
+      // memory_id: the row keeps the synced = 1 it was written with.
       const cloudId = (cloudResult as Record<string, unknown>).memory_id;
       if (cloudId && localId) {
         try {
@@ -105,7 +111,13 @@ export class HybridStorage implements StorageBackend {
   async updateMemory(id: number, body: Record<string, unknown>): Promise<unknown> {
     // Update both
     const results: Record<string, unknown> = {};
-    try { results.cloud = await this.cloud.updateMemory(id, body); } catch { results.cloud_error = 'Cloud unavailable'; }
+    let refused = false;
+    try {
+      results.cloud = await this.cloud.updateMemory(id, body);
+    } catch (err) {
+      refused = refusedUpdate(err);
+      results.cloud_error = refused ? (err as Error).message : 'Cloud unavailable';
+    }
 
     // Try to find local ID by cloud_id
     try {
@@ -116,7 +128,8 @@ export class HybridStorage implements StorageBackend {
       }
     } catch { /* non-critical */ }
 
-    return { ...results, success: true };
+    // Refused by the cloud: only the copy on this computer, if there is one, was changed.
+    return { ...results, success: refused ? 'local' in results : true };
   }
 
   async bulkDelete(ids: number[]): Promise<unknown> {
@@ -298,7 +311,8 @@ export class HybridStorage implements StorageBackend {
    * text saveMemory sends when the first attempt succeeds (3.34.1). A row
    * that cannot be decrypted with the key this install has is not sent: it
    * stays queued and does not hold up the rows behind it. At most 50 rows
-   * are pushed per pass.
+   * are pushed per pass. A row the server refuses to store (never-store list)
+   * was answered, not lost: it is marked synced with no cloud_id.
    */
   private async syncUnsynced(): Promise<void> {
     try {

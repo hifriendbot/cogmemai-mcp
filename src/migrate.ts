@@ -20,6 +20,7 @@ import { join, relative, extname, basename, sep } from 'node:path';
 import { git as runGit, isGitRev } from './exec.js';
 import { CloudStorage } from './storage-cloud.js';
 import { findPack, installPack } from './packs.js';
+import { notSaved } from './save-result.js';
 import { projectIdFor, syncGuardRules } from './guard-hooks.js';
 import { API_BASE, VERSION } from './config.js';
 import { scrubClip } from './scrub.js';
@@ -620,7 +621,8 @@ export async function assess(opt: AssessOptions): Promise<{ file: string; intent
       intentState = 'kept (the project already has an intent; pass --force to replace it with the migration scope)';
     } else {
       // The scope was drafted by the model, not written by the owner, and is recorded that way.
-      await storage.setIntent({ project_id: inv.project_id, content: scope.trim(), changed_by: 'agent' });
+      const refused = notSaved(await storage.setIntent({ project_id: inv.project_id, content: scope.trim(), changed_by: 'agent' }));
+      if (refused) throw new Error(refused);
       intentState = cur && cur.exists ? 'replaced' : 'installed';
     }
   } catch (e) {
@@ -631,7 +633,8 @@ export async function assess(opt: AssessOptions): Promise<{ file: string; intent
   let memories = 0;
   const save = async (body: Record<string, unknown>) => {
     try {
-      await storage.saveMemory({ scope: 'project', project_id: inv.project_id, ...body });
+      const refused = notSaved(await storage.saveMemory({ scope: 'project', project_id: inv.project_id, ...body }));
+      if (refused) throw new Error(refused);
       memories++;
     } catch (e) {
       log(`  ! memory ${body.subject}: ${(e as Error).message}`);
