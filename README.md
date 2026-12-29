@@ -6,6 +6,8 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://opensource.org/licenses/MIT)
 [![CogmemAi on Glama](https://glama.ai/mcp/servers/hifriendbot/cogmemai-mcp/badges/score.svg)](https://glama.ai/mcp/servers/hifriendbot/cogmemai-mcp)
 [![Quantum Safe](https://img.shields.io/badge/🛡%EF%B8%8F_Quantum-Safe-02ffba?style=flat&labelColor=1a1a2e)](https://hifriendbot.com/developer/)
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-hifriendbot-cogmemai-mcp-63ef5a48/badge.svg)](https://www.tensorblock.co/mcp/servers/github-hifriendbot-cogmemai-mcp-63ef5a48)
+
 
 # CogmemAi: The Smart, Safe, Persistent Memory That Keeps Ai in Line
 
