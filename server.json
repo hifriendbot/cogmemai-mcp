@@ -6,12 +6,12 @@
     "url": "https://github.com/hifriendbot/cogmemai-mcp",
     "source": "github"
   },
-  "version": "3.34.1",
+  "version": "3.34.2",
   "packages": [
     {
       "registryType": "npm",
       "identifier": "cogmemai-mcp",
-      "version": "3.34.1",
+      "version": "3.34.2",
       "transport": {
         "type": "stdio"
       },

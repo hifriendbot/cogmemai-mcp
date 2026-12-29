@@ -19,6 +19,10 @@ Every rogue-Ai story is the same story: an Ai acted, and nothing stood between t
 
 ## What's New in v3
 
+### Setup Files Your README Under Its Project (v3.34.2)
+
+When `setup` offers to load your README or CLAUDE.md, the memories it makes are now saved under the project in that folder, so they load in the sessions you open there. `import_memories` works again in cloud mode, and importing a backup from the dashboard puts each memory back in the project it came from.
+
 ### Maintenance Release: Guard, Shell Commands, Hybrid Sync, Retries (v3.34.1)
 
 Fixes in the guard, in the commands the package runs, in hybrid sync, in retries and in the scrubber. Upgrade if you use the hooks on Windows: a `git.cmd` in a project folder could be run in place of git.

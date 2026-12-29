@@ -2286,6 +2286,22 @@ async function offerDocumentIngest(apiKey: string): Promise<void> {
     return;
   }
 
+  await ingestProjectDocuments(apiKey, cwd, candidates);
+}
+
+/**
+ * Send project documents to memory, tagged with the project they came from.
+ * The id is worked out the same way the hooks do it, so the memories load in
+ * the sessions opened in this folder. Exported for the tests.
+ */
+export async function ingestProjectDocuments(
+  apiKey: string,
+  cwd: string,
+  candidates: Array<{ path: string; name: string; type: string }>
+): Promise<void> {
+  const projectId = detectProjectIdForHook(cwd);
+  log(`  ${DIM}Project: ${projectId}${RESET}`);
+
   for (const candidate of candidates) {
     try {
       let text = readFileSync(candidate.path, 'utf-8');
@@ -2303,7 +2319,7 @@ async function offerDocumentIngest(apiKey: string): Promise<void> {
           Authorization: `Bearer ${apiKey}`,
           'Content-Type': 'application/json',
         },
-        body: JSON.stringify({ text, document_type: candidate.type }),
+        body: JSON.stringify({ text, document_type: candidate.type, project_id: projectId }),
       });
 
       if (res.ok) {
