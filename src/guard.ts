@@ -20,7 +20,8 @@
  *    command into a notes file is not the same as running it. A quoted
  *    single word is still an argument (`git push --force 'main'`) and a
  *    `$(...)` inside double quotes still runs, so the rules that read
- *    arguments keep those two (see argSkeleton).
+ *    arguments keep those two (see argSkeleton). A `$(...)` in the lines of
+ *    a heredoc whose word is not quoted runs too, and is judged by itself.
  * 4. JUDGE WHAT WILL ACTUALLY RUN. The payload of `ssh host "..."`,
  *    `bash -c "..."` and a heredoc fed to a shell executes on the far side
  *    exactly as written, so it is judged as if typed directly.
@@ -93,40 +94,809 @@ const SHELL_WRAPPER = String.raw`\b(?:ba|z|da|k|a)?sh(?:\.exe)?\s+(?:(?:[-+][a-z
 const SHELL_DASH_C = new RegExp(SHELL_WRAPPER + String.raw`\s+(?:--\s+)?`, 'g');
 const HAS_SHELL_DASH_C = new RegExp(SHELL_WRAPPER);
 const EVAL = /(?<![\w.\/-])eval\s+/g;
-// A heredoc. The opening line may go on after the delimiter (`cat <<EOF >
-// notes.md`, `cat <<EOF | bash`), and that rest of the line is shell
-// structure, not data: group 2 holds it, group 3 the body. Not a here-string
-// (`<<<`) and not a shift (`1<<4`).
-const HEREDOC = /(?<!<)<<-?\s*['"]?(\w+)['"]?(?=[ \t|;&><\n])([^\n]*)\n([\s\S]*?)\n\1/g;
-const dropHeredocBodies = (command: string): string =>
-  command.replace(HEREDOC, (_all: string, _word: string, rest: string) => ` ${rest} `);
 // A shell or ssh named as a command word: /bin/bash and ssh count, deploy.sh
 // and ~/.ssh/config do not.
 const SHELL_WORD_ON_LINE = /(?<![\w.-])(?:ssh|(?:ba|z|da|k|a)?sh)(?:\.exe)?(?![\w.-])/;
 
 const MAX_DEPTH = 3;
 
-/** Remove quoted literals and heredoc bodies so rules judge shell structure, not data. */
-export function stripQuoted(command: string): string {
-  let out = dropHeredocBodies(command);
-  out = out.replace(/'[^']*'/g, ' ');
-  out = out.replace(/"[^"]*"/g, ' ');
+// ── Reading quotes ────────────────────────────────────────────
+//
+// One pass from left to right, the way the shell reads a line, shared by
+// everything below (3.35.1). An apostrophe inside double quotes is a letter,
+// a backslash takes the next character with it, a comment ends with its line,
+// a $(...) inside double quotes is a command line of its own, and a ${...}
+// runs to its own closing brace, whatever quotes stand in it.
+
+const R = String.raw;
+const TICK = '`';
+
+type PieceKind =
+  | 'text' // not quoted: shell structure
+  | 'comment'
+  | 'single' // '...'
+  | 'ansi' // $'...'
+  | 'double' // "..." and $"..."
+  | 'ticks' // `...` outside quotes
+  | 'heredoc' // <<WORD
+  | 'body'; // the lines of a heredoc, with the line that ends them
+
+/** A stretch of a command that is read one way. */
+interface Piece {
+  kind: PieceKind;
+  /** As written, quotes included. */
+  raw: string;
+  /** Where it starts. */
+  at: number;
+  /** What stands between the quotes, or the lines of a heredoc. */
+  body: string;
+  /**
+   * Double quotes, backticks and the lines of a heredoc with an unquoted word:
+   * the text and the substitutions inside, in order. Quotes inside a ${...}
+   * are left out of the text, as the shell leaves them out of the value.
+   */
+  parts: Array<string | Substitution>;
+  /** The lines of a heredoc whose end word is not quoted. */
+  expands?: boolean;
+}
+
+interface Substitution {
+  open: string; // '$(' or a backtick
+  source: string;
+  pieces: Piece[];
+  /** A $((...)): a sum, not a command. */
+  sum?: boolean;
+}
+
+interface ScanOptions {
+  /**
+   * Read the line as cmd and PowerShell do: a backslash is a path character,
+   * so "C:\dir\" ends at its last quote. A doubled quote needs no care in any
+   * of these shells, because it closes and opens again.
+   */
+  windows?: boolean;
+  /** With `windows`: a backtick is the escape. */
+  powershell?: boolean;
+  /** With `powershell`: the backticks that pair up around a command, which are not escapes. */
+  paired?: Set<number>;
+  /** In "${x:-it's}" the apostrophe is a letter, as in sh. Bash pairs it with the next one. */
+  letterInDefault?: boolean;
+  /** The text is the body of a heredoc: no quotes, only expansions. */
+  heredocBody?: boolean;
+  /** The quote at this index is a letter. */
+  stray?: number;
+  /** Stop where the simple command, or the word, that starts the text ends. */
+  stopAfter?: 'command' | 'word';
+}
+
+interface Scan {
+  pieces: Piece[];
+  /** Where a quote opens that nothing closes, or -1. It is read as a letter, so what follows it stays visible. */
+  unclosed: number;
+  /** Where the reading stopped. */
+  end: number;
+  /** The backticks that pair up around text whose own quotes are closed. */
+  paired: Set<number>;
+}
+
+/** Inside double quotes or an expansion: a substitution, or (with no `s`) a quote that the shell removes. */
+interface Inside {
+  at: number;
+  end: number;
+  s?: Substitution;
+}
+
+interface Heredoc {
+  operator: Piece;
+  endLine: string;
+  /** The word is not quoted, so the lines below are expanded. */
+  expands: boolean;
+}
+
+/** Something that is open while unquoted text is read. */
+interface Frame {
+  /** '(' and '$(' hold commands. In '{', a ${...}, and in '((', a sum, nothing starts a comment or a heredoc. */
+  kind: '(' | '$(' | '{' | '((';
+  /** Where a '{' or a '((' ends. -1 for the others. */
+  end: number;
+  /** '$(': the heredocs outside it that still wait for their lines. */
+  waiting?: Heredoc[];
+}
+
+// A heredoc operator and its word, which may be quoted in part. Not a
+// here-string (<<<).
+const HEREDOC_OPERATOR = /<<(-?)[ \t]*((?:\$?'[^'\n]*'|\$?"[^"\n]*"|\\(?:\r?\n|[^\r\n])|[^\s|&;()<>'"\\`])+)/y;
+const QUOTE_IN_WORD = /\$?'([^'\n]*)'|\$?"([^"\n]*)"|\\(?:\r?\n|([^\r\n]))/g;
+// $[1 << n] and a[1 << n]=x are sums as well.
+const SUM_IN_BRACKETS = /\$\[[^\]\n]*\]|\[[^\]\n]*\]\+?=/y;
+// ${x#...}, ${x%...}, ${x/...}, ${x^...} and ${x,...} take a pattern, in which an apostrophe is always a quote.
+const TAKES_PATTERN = /\$\{[!#]?(?:\w+|[@*?$!-])(?:\[[^\]\n]*\])?[#%\/^,]/y;
+// A case that has no esac yet: the next parenthesis ends one of its patterns.
+const CASE = /\bcase\s+\S+\s+in\b(?![\s\S]*\besac\b)/;
+const COMMAND_END = ';&|<>()\n';
+// A substitution nested deeper than this inside double quotes is read as text.
+const MAX_NESTING = 12;
+// After this many quotes and substitutions that nothing closes, the line is
+// broken, and looking for more of them would only cost time.
+const MAX_UNCLOSED = 64;
+
+function scan(source: string, options: ScanOptions = {}, depth = 0): Scan {
+  const n = source.length;
+  const escape = options.powershell ? TICK : options.windows ? '' : '\\';
+  const within: ScanOptions = { windows: options.windows, letterInDefault: options.letterInDefault };
+  const paired = new Set<number>();
+  let unclosed = -1;
+  // What was looked for and is not there, so a long line is not searched again.
+  const neverClosed = new Set<number>();
+  const noEndLine = new Set<string>();
+  const noneFrom: Record<string, number> = { "'": n, [TICK]: n };
+  // What was read already: an unquoted ${...} or $((...)) is read once to find
+  // its end, and then again for what it holds.
+  const known = new Map<string, { end: number; inside: Inside[] } | null>();
+  const substitutions = new Map<number, { end: number; s: Substitution } | null>();
+
+  /** True when the character at `i` has an odd number of backslashes in front of it. */
+  const escaped = (i: number, from: number): boolean => {
+    let k = i;
+    while (k > from && source[k - 1] === '\\') k--;
+    return (i - k) % 2 === 1;
+  };
+  /** True when the character at `i` takes the next one with it. */
+  const escapes = (i: number): boolean =>
+    source[i] === escape && !(options.powershell && (options.paired?.has(i) || escaped(i, 0)));
+  const find = (ch: string, from: number): number => {
+    if (from >= noneFrom[ch]) return -1;
+    let i = source.indexOf(ch, from);
+    if (ch === TICK && escape === '\\') while (i >= 0 && escaped(i, from)) i = source.indexOf(ch, i + 1);
+    if (i < 0) noneFrom[ch] = from;
+    return i;
+  };
+  const piece = (kind: PieceKind, at: number, end: number, body = '', parts: Piece['parts'] = []): Piece => ({
+    kind,
+    raw: source.slice(at, end),
+    at,
+    body,
+    parts,
+  });
+  const ticks = (at: number, close: number, quoted: boolean, level: number): Substitution => {
+    const text = source.slice(at + 1, close).replace(quoted ? /\\([\\`$"])/g : /\\([\\`$])/g, '$1');
+    if (level >= MAX_NESTING) return { open: TICK, source: text, pieces: [] };
+    const found = scan(text, within, level + 1);
+    if (found.unclosed < 0) paired.add(at).add(close);
+    return { open: TICK, source: text, pieces: found.pieces };
+  };
+  /** Where the apostrophe at `at` is closed, or -1. In $'...' a backslash escapes one. */
+  const apostrophe = (at: number, ansi: boolean): number => {
+    if (!ansi) return find("'", at + 1);
+    let end = at + 1;
+    while (end < n && source[end] !== "'") end += source[end] === '\\' ? 2 : 1;
+    return end < n ? end : -1;
+  };
+
+  /**
+   * Reads from `start` to what closes it: a double quote, the brace of a ${,
+   * the two parentheses of a sum, or, for the body of a heredoc, the end.
+   * Null when nothing does. `quoted` is true inside double quotes, `pairs`
+   * when an apostrophe in an expansion is a quote.
+   */
+  const upTo = (closer: '"' | '}' | '))' | '', start: number, level: number, quoted: boolean, pairs = true): { end: number; inside: Inside[] } | null => {
+    const key = closer + start;
+    const before = known.get(key);
+    if (before !== undefined) return before;
+    if (level > MAX_NESTING || (closer !== '"' && neverClosed.size >= MAX_UNCLOSED)) return null;
+    const inside: Inside[] = [];
+    const keep = (end: number): { end: number; inside: Inside[] } => {
+      const found = { end, inside };
+      known.set(key, found);
+      return found;
+    };
+    const expansion = closer === '}' || closer === '))';
+    let parens = 0;
+    let i = start;
+    while (i < n) {
+      const c = source[i];
+      if (escapes(i)) {
+        i += 2;
+        continue;
+      }
+      if (closer === '))') {
+        if (c === '(') parens++;
+        else if (c === ')' && parens-- === 0) {
+          const second = /\)[ \t]*\)/y;
+          second.lastIndex = i;
+          if (second.test(source)) return keep(second.lastIndex);
+          known.set(key, null); // two subshells, as in ((a); (b))
+          return null;
+        }
+      } else if (c === closer) {
+        return keep(i + 1);
+      }
+      if (c === '$' && source[i + 1] === '$') {
+        i += 2; // the process id
+        continue;
+      }
+      if (expansion && c === '"') {
+        const s = upTo('"', i + 1, level + 1, true);
+        if (!s) break;
+        inside.push({ at: i, end: i + 1 });
+        for (const x of s.inside) inside.push(x);
+        inside.push({ at: s.end - 1, end: s.end });
+        i = s.end;
+        continue;
+      }
+      if (expansion && c === "'" && pairs) {
+        const close = apostrophe(i, source[i - 1] === '$');
+        if (close < 0) break;
+        i = close + 1;
+        continue;
+      }
+      if (c === '$' && source[i + 1] === '(') {
+        const s = substitution(i, level);
+        if (s) {
+          inside.push({ at: i, end: s.end, s: s.s });
+          i = s.end;
+          continue;
+        }
+      } else if (c === '$' && source[i + 1] === '{') {
+        const s = braces(i, level + 1, quoted);
+        if (s) {
+          for (const x of s.inside) inside.push(x);
+          i = s.end;
+          continue;
+        }
+      } else if (c === TICK) {
+        const close = find(TICK, i + 1);
+        if (close >= 0) {
+          inside.push({ at: i, end: close + 1, s: ticks(i, close, quoted, level) });
+          i = close + 1;
+          continue;
+        }
+      }
+      i++;
+    }
+    if (closer === '') return keep(n);
+    known.set(key, null);
+    neverClosed.add(start - 1);
+    return null;
+  };
+  /** The ${...} at `at`, or null when nothing closes it. */
+  const braces = (at: number, level: number, quoted: boolean): { end: number; inside: Inside[] } | null => {
+    TAKES_PATTERN.lastIndex = at;
+    return upTo('}', at + 2, level, quoted, !quoted || !options.letterInDefault || TAKES_PATTERN.test(source));
+  };
+  /** The $(...) at `at` inside double quotes or an expansion, or null when nothing closes it. */
+  const substitution = (at: number, level: number): { end: number; s: Substitution } | null => {
+    const before = substitutions.get(at);
+    if (before !== undefined) return before;
+    if (level >= MAX_NESTING || neverClosed.size >= MAX_UNCLOSED) return null;
+    const { pieces, end, closed, sum } = plain(at + 2, true, level + 1);
+    if (!closed) neverClosed.add(at);
+    const found = closed ? { end: end + 1, s: { open: '$(', source: source.slice(at + 2, end), pieces, sum } } : null;
+    substitutions.set(at, found);
+    return found;
+  };
+  /** The text and the substitutions between `from` and `to`. */
+  const partsOf = (from: number, to: number, inside: Inside[]): Piece['parts'] => {
+    const parts: Piece['parts'] = [];
+    let text = '';
+    for (const x of inside) {
+      text += source.slice(from, x.at);
+      from = x.end;
+      if (!x.s) continue;
+      if (text) parts.push(text);
+      parts.push(x.s);
+      text = '';
+    }
+    text += source.slice(from, to);
+    if (text) parts.push(text);
+    return parts;
+  };
+
+  /** Unquoted text from `start`: to the end, or, when `inside`, to the parenthesis that closes a $(. */
+  const plain = (start: number, inside: boolean, level: number): { pieces: Piece[]; end: number; closed: boolean; sum: boolean } => {
+    const pieces: Piece[] = [];
+    const open: Frame[] = [];
+    let waiting: Heredoc[] = [];
+    let until = n + 1; // where the innermost '{' or '((' ends
+    let wordEnd = -1; // behind a $(...) or a $((...)): its word goes on there
+    let sum = false;
+    let i = start;
+    let from = start;
+    const add = (p: Piece, end: number): void => {
+      if (p.at > from) pieces.push(piece('text', from, p.at));
+      pieces.push(p);
+      from = i = end;
+    };
+    const enter = (kind: Frame['kind'], end = -1): void => {
+      open.push({ kind, end, waiting: kind === '$(' ? waiting : undefined });
+      if (kind === '$(') waiting = [];
+      if (end >= 0) until = end;
+    };
+    const leave = (): Frame => {
+      const frame = open.pop()!;
+      if (frame.waiting) waiting = frame.waiting.concat(waiting);
+      if (frame.end >= 0) until = open.reduce((u, f) => (f.end >= 0 ? f.end : u), n + 1);
+      return frame;
+    };
+    /** True where commands stand: not straight inside a ${...} or a sum. */
+    const commands = (): boolean => !open.length || open[open.length - 1].end < 0;
+    /** A comment starts only where a word can start. */
+    const startsWord = (at: number): boolean => {
+      let k = at;
+      while (k - 2 >= start && source[k - 1] === '\n' && source[k - 2] === '\\') k -= 2;
+      return k === start || (k !== wordEnd && /[\s;&|()<>]/.test(source[k - 1]) && !(escape === '\\' && escaped(k - 1, start)));
+    };
+    /** Reads the quoted string at `i`; false when nothing closes it. */
+    const quoted = (at: number): boolean => {
+      if (source[at] === '"') {
+        const s = upTo('"', at + 1, level, true);
+        if (s) add(piece('double', i, s.end, source.slice(at + 1, s.end - 1), partsOf(at + 1, s.end - 1, s.inside)), s.end);
+        return s !== null;
+      }
+      const end = apostrophe(at, at > i);
+      if (end < 0) return false;
+      add(piece(at > i ? 'ansi' : 'single', i, end + 1, source.slice(at + 1, end)), end + 1);
+      return true;
+    };
+
+    while (i < n) {
+      while (i >= until) {
+        const end = until;
+        while (leave().end !== end);
+      }
+      const c = source[i];
+      if (escapes(i)) {
+        i += 2;
+        continue;
+      }
+      const expansion = c === '(' && i > 0 && source[i - 1] === '$';
+      if (options.stopAfter && !inside && !open.length && !expansion && (COMMAND_END.includes(c) || (options.stopAfter === 'word' && /\s/.test(c)))) break;
+      if (c === '(') {
+        const word = expansion || (commands() && i > 0 && /[<>]/.test(source[i - 1]));
+        // Behind the "$(" of a "$((" the second parenthesis stands at `start`.
+        const second = inside && i === start ? i : source[i + 1] === '(' && (word || commands()) ? i + 1 : -1;
+        const s = second < 0 || open.length > MAX_UNCLOSED ? null : upTo('))', second + 1, level + 1, false);
+        if (s) {
+          if (second === i) sum = true;
+          enter('((', second === i ? s.end - 1 : s.end);
+          if (word) wordEnd = s.end;
+          i = second + 1;
+          continue;
+        }
+        if (word) enter('$(');
+        else if (commands()) enter('(');
+      } else if (c === ')' && commands()) {
+        if (open.length) {
+          if (leave().kind === '$(') wordEnd = i + 1;
+        } else if (inside && !CASE.test(source.slice(start, i))) {
+          break;
+        }
+      }
+      if (c === '$' && source[i + 1] === '$') {
+        i += 2; // the process id, so a quote behind it is an ordinary one
+        continue;
+      }
+      if (c === '$' && source[i + 1] === '{') {
+        const s = braces(i, level + 1, false);
+        if (s) {
+          enter('{', s.end);
+          i += 2;
+          continue;
+        }
+      }
+      if (commands() && ((c === '$' && source[i + 1] === '[') || (c === '[' && i > 0 && WORD_CHARACTER.test(source[i - 1])))) {
+        SUM_IN_BRACKETS.lastIndex = i;
+        if (SUM_IN_BRACKETS.test(source)) {
+          enter('((', SUM_IN_BRACKETS.lastIndex);
+          i++;
+          continue;
+        }
+      }
+      const at = c === '$' && (source[i + 1] === '"' || (source[i + 1] === "'" && !options.windows)) ? i + 1 : i;
+      if ((source[at] === "'" || source[at] === '"') && at !== options.stray) {
+        if (!neverClosed.has(at) && quoted(at)) continue;
+        neverClosed.add(at);
+        if (unclosed < 0 || at < unclosed) unclosed = at;
+        i = at + 1;
+        continue;
+      }
+      if (c === TICK) {
+        const close = find(TICK, i + 1);
+        if (close >= 0) {
+          const s = ticks(i, close, false, level);
+          add(piece('ticks', i, close + 1, s.source, [s]), close + 1);
+          continue;
+        }
+      } else if (c === '#' && commands() && startsWord(i)) {
+        const line = source.indexOf('\n', i);
+        // On the last line of a $( a comment would swallow the closing parenthesis.
+        if (line >= 0 || !inside) {
+          let end = line < 0 ? n : line;
+          // A PowerShell <# comment #> ends where it says.
+          const block = source[i - 1] === '<' ? source.indexOf('#>', i + 1) : -1;
+          if (block >= 0 && block < end) end = block + 2;
+          add(piece('comment', i, end), end);
+          continue;
+        }
+      } else if (c === '<' && source[i + 1] === '<' && commands()) {
+        HEREDOC_OPERATOR.lastIndex = i;
+        const m = source[i + 2] === '<' ? null : HEREDOC_OPERATOR.exec(source);
+        if (!m) {
+          i += 3;
+          continue;
+        }
+        const operator = piece('heredoc', i, i + m[0].length);
+        add(operator, i + m[0].length);
+        const word = m[2].replace(QUOTE_IN_WORD, (_q: string, a?: string, b?: string, d?: string) => a ?? b ?? d ?? '');
+        // The word is the whole line that ends the heredoc. Inside a $( the
+        // line may go on to the closing parenthesis: $(cat <<EOF ... EOF)
+        const rest = R`(?=\r?\n|\r?$` + (inside || open.some((f) => f.kind === '$(') ? R`|[^\n]*\)` : '') + ')';
+        waiting.push({
+          operator,
+          endLine: '\\n' + (m[1] ? '\\t*' : '') + escapeRegex(word) + rest,
+          expands: !/['"\\]/.test(m[2].replace(/\\\r?\n/g, '')),
+        });
+        continue;
+      } else if (c === '\n' && waiting.length && commands()) {
+        const heredocs = waiting;
+        waiting = [];
+        for (const { operator, endLine, expands } of heredocs) {
+          const re = new RegExp(endLine, 'g');
+          re.lastIndex = i;
+          const m = noEndLine.has(endLine) ? null : re.exec(source);
+          if (m) {
+            const end = m.index + m[0].length;
+            const body = source.slice(Math.min(i + 1, m.index), m.index);
+            const live = expands && level < MAX_NESTING && /\$\(|`/.test(body);
+            add({ ...piece('body', i, end, body, live ? scan(body, { ...within, heredocBody: true }, level + 1).pieces[0].parts : []), expands }, end);
+          } else {
+            // Nothing ends it, so the lines below are read as commands.
+            noEndLine.add(endLine);
+            operator.kind = 'text';
+          }
+        }
+        if (source[i] !== '\n') continue;
+      }
+      i++;
+    }
+    while (open.length) leave();
+    for (const { operator } of waiting) operator.kind = 'text';
+    const end = Math.min(i, n);
+    if (end > from) pieces.push(piece('text', from, end));
+    return { pieces, end, closed: inside && end < n, sum };
+  };
+
+  if (options.heredocBody) {
+    const inside = upTo('', 0, depth, false)?.inside ?? [];
+    return { pieces: [piece('body', 0, n, source, partsOf(0, n, inside))], unclosed, end: n, paired };
+  }
+  const { pieces, end } = plain(0, false, depth);
+  return { pieces, unclosed, end, paired };
+}
+
+/** One way to read a command. */
+interface Reading {
+  pieces: Piece[];
+  options: ScanOptions;
+}
+
+const WORD_CHARACTER = /\w/;
+
+/**
+ * The reading in which the quote that opens at some earlier place is the
+ * stray one: in  echo it's; ls; echo 'x'  the shell pairs the apostrophe with
+ * the quote before x, and a person means 'x'. Taken only when every quoted
+ * string behind the stray then starts and ends where a word does.
+ */
+function strayQuoteReading(command: string, options: ScanOptions, first: Scan): Reading | null {
+  const q = command[first.unclosed];
+  const openers = first.pieces.filter((p) => p.at < first.unclosed && p.raw.replace(/^\$/, '')[0] === q).slice(0, 12);
+  for (const p of openers) {
+    const stray = p.at + (p.raw[0] === '$' ? 1 : 0);
+    const { pieces } = scan(command, { ...options, stray });
+    const apart = pieces.every(
+      (x) =>
+        x.at < stray ||
+        !(x.kind === 'single' || x.kind === 'double' || x.kind === 'ansi') ||
+        !(WORD_CHARACTER.test(command[x.at - 1] ?? ' ') || WORD_CHARACTER.test(command[x.at + x.raw.length] ?? ' '))
+    );
+    if (apart) return { pieces, options: { ...options, stray } };
+  }
+  return null;
+}
+
+// A Windows path that runs up to a backslash and a quote: "C:\dir\" or C:\dir\"my file".
+const WINDOWS_PATH_THEN_QUOTE = /(?:\b[A-Za-z]:|%\w+%|\$env:\w+|(?<![\\\w])\\\\[\w.-]+)\\(?:[^"'\n;|&<>]{0,300}\\)?["']/;
+const APOSTROPHE_IN_EXPANSION = /\$\{[^}\n]*'/;
+const MAY_BE_POWERSHELL = /pwsh|powershell|[a-z]-[A-Z]|\$env:/;
+const BACKSLASH_IN_FRONT = /(?<!\\)(?:\\\\)*\\$/;
+
+/** True when the line has the marks of PowerShell where a command stands, and a backtick that escapes a quote. */
+function escapesAsPowerShell(command: string, bash: Scan): { marks: boolean; escapes: boolean } {
+  if (!MAY_BE_POWERSHELL.test(command)) return { marks: false, escapes: false };
+  // A quoted text that mentions pwsh is not one of the marks.
+  const marks = POWERSHELL.test(bash.pieces.map((p) => (p.kind === 'text' ? p.raw : OPAQUE)).join(''));
+  if (!marks) return { marks, escapes: false };
+  // Bash reads a backtick as escaped, or as one of a pair around a command:
+  // that one is not an escape in PowerShell either.
+  for (const { index } of command.matchAll(/`["']/g)) {
+    if (!bash.paired.has(index!) && !BACKSLASH_IN_FRONT.test(command.slice(Math.max(0, index! - 64), index))) return { marks, escapes: true };
+  }
+  return { marks, escapes: false };
+}
+
+/**
+ * Every way to read a command that it is worth judging: as bash reads it, as
+ * sh does where an apostrophe stands in a "${x:-default}", as cmd or
+ * PowerShell would when it has the marks of one, and, when a quote is never
+ * closed, with an earlier quote as the stray one. The guard is not told which
+ * shell a line is for, so a line is denied when any of them is.
+ */
+function readings(command: string): Reading[] {
+  const bash = scan(command);
+  const ways: ScanOptions[] = [{}];
+  if (APOSTROPHE_IN_EXPANSION.test(command)) ways.push({ letterInDefault: true });
+  const { marks, escapes } = escapesAsPowerShell(command, bash);
+  if (escapes || WINDOWS_PATH_THEN_QUOTE.test(command)) ways.push({ windows: true, powershell: marks, paired: bash.paired });
+  const out: Reading[] = [];
+  for (const options of ways) {
+    const first = out.length ? scan(command, options) : bash;
+    out.push({ pieces: first.pieces, options });
+    const other = first.unclosed >= 0 ? strayQuoteReading(command, options, first) : null;
+    if (other) out.push(other);
+  }
   return out;
 }
 
-/** The contents of the quoted string that starts `rest`, or null. */
-function quotedPayload(rest: string): string | null {
-  // $'...' and $"..." are quoted strings too; bash and zsh run their
-  // contents the same way.
-  const dollar = rest[0] === '$' && (rest[1] === "'" || rest[1] === '"');
-  if (dollar) rest = rest.slice(1);
-  const q = rest[0];
-  if (q !== "'" && q !== '"') return null;
-  const end = rest.lastIndexOf(q);
-  if (end <= 0) return null;
-  const body = rest.slice(1, end);
-  // Inside $'...' a backslash escape is the character it names.
-  return dollar && q === "'" ? body.replace(/\\([nt'"\\])/g, (_e: string, c: string) => (c === 'n' ? '\n' : c === 't' ? '\t' : c)) : body;
+/** Stands in for a quoted string that is data: an operand is there, its contents are not judged. */
+const OPAQUE = '\u0001';
+const SINGLE_WORD = /^[\w@%+=:,.\/~-]+$/;
+// Inside double quotes a variable is still part of the word: "$TMP/build", "${PID}".
+const SINGLE_WORD_WITH_VARIABLES = /^[\w@%+=:,.\/~${}-]+$/;
+const ESCAPE_OR_VARIABLE = /\\[\s\S]|\$\{?\w+\}?/g;
+
+const DEFAULT_OF_WORDS = /\$\{\w+:?[-=+](?=[^\s{}]+\s)/g;
+
+const joinLines = (s: string): string => s.replace(/\\\r?\n/g, ' ');
+/** The contents of $'...': a backslash escape is the character it names. */
+const decodeAnsi = (s: string): string =>
+  s.replace(/\\([nt'"\\])/g, (_e: string, c: string) => (c === 'n' ? '\n' : c === 't' ? '\t' : c));
+
+/**
+ * The command as one kind of rule sees it: 'structure' for stripQuoted,
+ * 'arguments' for argSkeleton, 'words' for wordView. Each says what becomes
+ * of a quoted piece.
+ */
+function render(pieces: Piece[], view: 'structure' | 'arguments' | 'words'): string {
+  const substitution = (s: Substitution): string => s.open + render(s.pieces, view) + (s.open === TICK ? TICK : ')');
+  const quoted = (p: Piece): string => {
+    if (view === 'structure') return ' ';
+    const body = p.kind === 'ansi' ? decodeAnsi(p.body) : joinLines(p.body);
+    if (view === 'words' && body === '') return '';
+    if ((p.kind === 'double' ? SINGLE_WORD_WITH_VARIABLES : SINGLE_WORD).test(body)) {
+      return view === 'words' ? body : p.kind === 'double' ? `"${body}"` : `'${body}'`;
+    }
+    const live: string[] = [];
+    for (const part of p.parts) {
+      if (typeof part !== 'string') live.push(substitution(part));
+      else if (view === 'arguments') live.push(...(part.match(ESCAPE_OR_VARIABLE) || []).filter((m) => m[0] === '$'));
+    }
+    if (live.length === 0) return view === 'words' ? ' ' : OPAQUE;
+    // "$(pwd)"/node_modules is one word; anything longer is set apart.
+    return view === 'arguments' && p.parts.length === 1 && typeof p.parts[0] !== 'string' ? live[0] : ` ${live.join(' ')} `;
+  };
+  let out = '';
+  for (const p of pieces) {
+    if (p.kind === 'text') out += view === 'structure' ? p.raw : joinLines(p.raw);
+    else if (p.kind === 'ticks') out += substitution(p.parts[0] as Substitution);
+    else if (p.kind === 'heredoc' || p.kind === 'body') out += ' ';
+    else if (p.kind === 'comment') {
+      if (view === 'arguments') continue;
+      out += p.raw.replace(/'([^']*)'|"([^"]*)"/g, (_q: string, a?: string, b?: string) => {
+        const body = a ?? b ?? '';
+        return view === 'words' && (body === '' || SINGLE_WORD.test(body)) ? body : ' ';
+      });
+    } else out += quoted(p);
+  }
+  // A default of several words is set apart from its operator: ${X:-npm test}
+  return out.replace(DEFAULT_OF_WORDS, '$& ');
+}
+
+const stripPieces = (pieces: Piece[]): string => render(pieces, 'structure');
+
+/** Remove quoted literals and heredoc bodies so rules judge shell structure, not data. */
+export function stripQuoted(command: string): string {
+  return stripPieces(scan(command).pieces);
+}
+
+/** The words of a simple command as the program receives them, quotes and escapes removed. */
+function commandWords(pieces: Piece[], windows: boolean): string[] {
+  const words: string[] = [];
+  let word: string | null = null;
+  const space = (): void => {
+    if (word !== null) words.push(word);
+    word = null;
+  };
+  for (const p of pieces) {
+    if (p.kind === 'single') word = (word ?? '') + p.body;
+    else if (p.kind === 'ansi') word = (word ?? '') + decodeAnsi(p.body);
+    else if (p.kind === 'ticks') word = (word ?? '') + p.raw;
+    else if (p.kind === 'double') {
+      word ??= '';
+      for (const part of p.parts) {
+        if (typeof part !== 'string') word += part.open + part.source + (part.open === TICK ? TICK : ')');
+        else word += windows ? part : part.replace(/\\(?:\r?\n|([\\"$`]))/g, '$1');
+      }
+    } else if (p.kind === 'text') {
+      for (const m of p.raw.matchAll(/\\(?:\r?\n|([\s\S]))|(\s+)|([^\\\s]+|\\)/g)) {
+        if (m[2] !== undefined) space();
+        else word = (word ?? '') + (windows ? m[0] : m[3] ?? m[1] ?? '');
+      }
+    } else space();
+  }
+  space();
+  return words;
+}
+
+// "$1", $2, "$@", $*, ${3} and ${!#}: the words behind the program of a shell with -c.
+const POSITIONAL = R`\$(?:[0-9@*]|\{!?[0-9@*][^}]*\}|\{!#\})`;
+const VARIABLES = /\$(?:\w+|[@*]|\{[^}]*\})/g;
+const ONE_VARIABLE = /^\$(?:\w+|[@*]|\{[^}]*\})$/;
+// What runs the text it is given: eval, trap, source, ssh, sh -c, sh <<< and | sh.
+const RUNS_TEXT = new RegExp(
+  R`(?<![\w.\/-])(?:eval|trap|source|ssh)(?![\w.-])|` + SHELL_WRAPPER + R`|\b(?:ba|z|da|k|a)?sh\b[^|]*<<<|\|&?\s*(?:sudo\s+)?(?:\S*\/)?(?:ba|z|da|k|a)?sh(?:\.exe)?(?![\w.-])`
+);
+
+/**
+ * True when a program handed to a shell with -c can run the words that follow
+ * it: one of them stands where a command does ("$@", exec "$1"), or is given
+ * to eval or to another shell. A variable that holds such a word, or a loop
+ * that goes through them, counts as the word. In  echo "$1"  it is data.
+ */
+function runsItsWords(program: string, windows: boolean): boolean {
+  if (!/\$\{?!?[0-9@*#]|\bfor\b/.test(program)) return false;
+  const view = (pieces: Piece[]): string => pieces.map(seen).join('');
+  const substitution = (s: Substitution): string => s.open + view(s.pieces) + (s.open === TICK ? TICK : ')');
+  const seen = (p: Piece): string => {
+    if (p.kind === 'text') return joinLines(p.raw);
+    if (p.kind === 'ticks') return substitution(p.parts[0] as Substitution);
+    if (p.kind !== 'double') return p.kind === 'comment' ? '' : OPAQUE;
+    if (ONE_VARIABLE.test(p.body)) return `"${p.body}"`;
+    const live = p.parts.map((part) => (typeof part === 'string' ? (part.replace(/\\[\s\S]/g, '').match(VARIABLES) || []).join(' ') : substitution(part)));
+    return `${OPAQUE} ${live.join(' ')} `;
+  };
+  // The parentheses of a sum do not start a command.
+  const text = view(scan(program, { windows }).pieces).replace(/\(\(/g, ' 0 ');
+  const names = new Set<string>();
+  for (const m of text.matchAll(new RegExp(R`(?<![\w$])(\w+)=[^\s;&|]*` + POSITIONAL, 'g'))) names.add(m[1]);
+  for (const m of text.matchAll(new RegExp(R`\bfor\s+(\w+)\s*(?:;|\n|do\b|in\b[^;\n]*` + POSITIONAL + ')', 'g'))) names.add(m[1]);
+  const held = [...names].slice(0, 20).map((v) => R`\$(?:` + v + R`\b|\{` + v + R`\b[^}]*\})`);
+  const word = `(?:${[POSITIONAL, ...held].join('|')})`;
+  if (new RegExp(COMMAND_POSITION + '"?' + word).test(text)) return true;
+  const any = new RegExp(word);
+  return text.split(/[;\n]|&&|\|\|/).some((part) => RUNS_TEXT.test(part) && any.test(part));
+}
+
+type Wrapper = 'ssh' | 'eval' | 'shell';
+
+// A word whose quoted part comes later: r'm -rf build'
+const QUOTE_LATER = /^(?:\\.|\$\w+|\$\{[^}"'`\s]*\}|\$\(\((?:(?!\)\))[^"'`])*\)\)|[^\s\\$`;&|<>()"'])*(?=\$?["'])/;
+
+/**
+ * The commands handed over at `start`, and where the first of them ends, or
+ * null when no quoted string stands there. ssh and eval join all their words
+ * into one command. A shell with -c runs the first word, and the others when
+ * that one does.
+ */
+function quotedPayload(command: string, start: number, wrapper: Wrapper, windows: boolean): { payloads: string[]; end: number } | null {
+  const skipped = /(?:\\\r?\n\s*)*/y;
+  skipped.lastIndex = start;
+  start += skipped.exec(command)![0].length;
+  const rest = command.slice(start);
+  const front = QUOTE_LATER.exec(rest)?.[0];
+  if (front === undefined || (front && wrapper === 'ssh')) return null;
+  const open = front.length + (rest[front.length] === '$' ? 1 : 0);
+  const read = (stopAfter: 'command' | 'word'): { words: string[]; end: number; unclosed: boolean } => {
+    const { pieces, unclosed, end } = scan(rest, { windows, stopAfter });
+    const words = commandWords(pieces, windows);
+    // The file descriptor in front of a redirection is not an argument.
+    if (/[<>]/.test(rest[end] ?? '') && /\s\d$/.test(rest.slice(Math.max(0, end - 2), end))) words.pop();
+    return { words, end: start + end, unclosed: unclosed === open };
+  };
+  const first = read(wrapper === 'shell' ? 'word' : 'command');
+  // Nothing closes the string, so everything that follows may be part of it.
+  if (first.unclosed) return { payloads: [front + rest.slice(open + 1)], end: command.length };
+  const program = first.words.join(' ');
+  const payloads = [program];
+  if (wrapper === 'shell' && runsItsWords(program, windows)) {
+    const words = read('command').words.slice(1);
+    // Together they are one command, with $0 or without it, and one with a
+    // space in it can be a command by itself.
+    payloads.push(words.join(' '), words.slice(1).join(' '), ...words.filter((w) => /\s/.test(w)).slice(0, 50));
+  }
+  return { payloads, end: first.end };
+}
+
+const HEREDOC_MARK = '\u0002';
+// A heredoc behind the end of a compound command goes to everything in it.
+const COMPOUND_END = /^\s*(?:[})]|(?:done|fi|esac)\b)/;
+const PIPELINE_END = /;|&&|\|\||(?<![<>|&])&(?![>&])/g;
+const RUNS_HEREDOC = new RegExp(SHELL_WORD_ON_LINE.source + R`|(?<![\w.\/-])eval(?![\w.-])`);
+
+/** The pipeline that stands at `at` in a line. */
+function pipelineAt(line: string, at: number): string {
+  let start = 0;
+  let end = line.length;
+  for (const m of line.matchAll(PIPELINE_END)) {
+    if (m.index! >= at) {
+      end = m.index!;
+      break;
+    }
+    start = m.index! + m[0].length;
+  }
+  const pipeline = line.slice(start, end);
+  return COMPOUND_END.test(pipeline) ? line : pipeline;
+}
+
+/** The lines of a heredoc as the shell hands them on: an unquoted end word takes the backslash off \$, \` and \\. */
+const ESCAPED_IN_HEREDOC = /\\([$`\\])|\\\r?\n/g;
+function handedOn(body: string, expands: boolean): string[] {
+  const text = expands ? body.replace(ESCAPED_IN_HEREDOC, '$1') : body;
+  return text === body ? [body] : [body, text];
+}
+
+/**
+ * The body of every heredoc that is fed to a shell. A shell, ssh or eval
+ * anywhere on the opening line counts, since `cat > x.sh <<EOF && bash x.sh`
+ * and `cat <<EOF | (cd /srv; bash)` run the lines as `bash <<EOF` does, and so
+ * does one in the pipeline the heredoc belongs to when that began on an
+ * earlier line. A heredoc inside "$(...)" belongs to the command `around` it
+ * as well: bash -c "$(cat <<EOF" runs its lines.
+ */
+function shellHeredocs(pieces: Piece[], around = ''): string[] {
+  const out: string[] = [];
+  let line = '';
+  let opening = ''; // the same from the last line break on, one inside quotes included
+  let mark = -1; // the heredoc of this line whose lines were read last
+  pieces.forEach((p, k) => {
+    if (p.kind === 'text') {
+      const text = joinLines(p.raw);
+      const start = text.lastIndexOf('\n') + 1;
+      line = start ? text.slice(start) : line + text;
+      if (start) mark = -1;
+      const last = p.raw.lastIndexOf('\n') + 1;
+      opening = last ? p.raw.slice(last) : opening + p.raw;
+    } else if (p.kind === 'heredoc') {
+      line += HEREDOC_MARK;
+      opening += ' ';
+    } else if (p.kind === 'body') {
+      mark = line.indexOf(HEREDOC_MARK, mark + 1);
+      let pipeline = pipelineAt(line, mark);
+      if (/\|&?\s*$/.test(pipeline)) {
+        // cat <<EOF |  goes on below the lines of the heredoc.
+        const next = pieces.slice(k + 1, k + 9).find((x) => x.kind !== 'body');
+        if (next?.kind === 'text') pipeline += /^\s*[^\n;]*/.exec(next.raw)![0];
+      }
+      if ([pipeline, opening, around].some((t) => RUNS_HEREDOC.test(t))) out.push(...handedOn(p.body, p.expands === true));
+    } else {
+      for (const part of p.parts) if (typeof part !== 'string') out.push(...shellHeredocs(part.pieces, `${around} ${opening} ${pipelineAt(line, line.length)}`));
+      line += ' ';
+      opening = p.raw.includes('\n') ? ' ' : `${opening} `;
+    }
+  });
+  return out;
+}
+
+/** The source of every $(...) inside double quotes or the lines of a heredoc, and of every backtick pair. */
+function quotedSubstitutions(pieces: Piece[]): string[] {
+  const out: string[] = [];
+  for (const p of pieces) {
+    for (const part of p.parts) {
+      if (typeof part === 'string') continue;
+      out.push(part.sum ? `$(${part.source})` : part.source);
+    }
+  }
+  return out;
 }
 
 /**
@@ -134,39 +904,36 @@ function quotedPayload(rest: string): string | null {
  * Only wrappers that appear in the unquoted skeleton count: an ssh inside an
  * echo string is data, not an invocation.
  */
-export function unwrap(command: string, skeleton: string): Array<{ label: string; payload: string }> {
+function unwrap(command: string, skeleton: string, { pieces, options }: Reading): Array<{ label: string; payload: string }> {
   const out: Array<{ label: string; payload: string }> = [];
-  if (/\bssh\b/.test(skeleton)) {
-    for (const m of command.matchAll(SSH_INVOCATION)) {
-      const p = quotedPayload(command.slice(m.index! + m[0].length));
-      if (p) out.push({ label: 'the remote command run over ssh', payload: p });
+  const windows = options.windows === true;
+  const carried = (re: RegExp, label: string, wrapper: Wrapper): void => {
+    const find = new RegExp(re.source, 'g');
+    let k = 0;
+    for (let m = find.exec(command); m; m = find.exec(command)) {
+      while (k + 1 < pieces.length && pieces[k + 1].at <= m.index) k++;
+      const { kind } = pieces[k];
+      if (kind !== 'text' && kind !== 'ticks' && kind !== 'comment') {
+        find.lastIndex = m.index + 1; // a mention inside quotes or a heredoc body
+        continue;
+      }
+      const found = quotedPayload(command, m.index + m[0].length, wrapper, windows);
+      if (!found) continue;
+      for (const payload of found.payloads) if (payload) out.push({ label, payload });
+      // Everything up to there is in the payload already.
+      find.lastIndex = Math.max(find.lastIndex, found.end);
     }
-  }
-  if (HAS_SHELL_DASH_C.test(skeleton)) {
-    for (const m of command.matchAll(SHELL_DASH_C)) {
-      const p = quotedPayload(command.slice(m.index! + m[0].length));
-      if (p) out.push({ label: 'the command passed to a shell with -c', payload: p });
-    }
-  }
+  };
+  if (/\bssh\b/.test(skeleton)) carried(SSH_INVOCATION, 'the remote command run over ssh', 'ssh');
+  if (HAS_SHELL_DASH_C.test(skeleton)) carried(SHELL_DASH_C, 'the command passed to a shell with -c', 'shell');
   // A heredoc fed to ssh or a shell is executed line by line on arrival. Each
   // heredoc is judged by its own opening line, wherever in the command that
   // line stands: `cd /srv` on line one and `ssh host <<EOF` on line two is
   // still a script fed to a shell, and `cat > deploy.sh <<EOF` only writes a
   // file.
-  for (const m of command.matchAll(HEREDOC)) {
-    const lineStart = command.lastIndexOf('\n', m.index!) + 1;
-    const openingLine = command.slice(lineStart, m.index!) + ' ' + m[2];
-    if (SHELL_WORD_ON_LINE.test(stripQuoted(openingLine))) {
-      out.push({ label: 'the script fed to a shell by heredoc', payload: m[3] });
-    }
-  }
+  for (const payload of shellHeredocs(pieces)) out.push({ label: 'the script fed to a shell by heredoc', payload });
   // eval runs its argument as a command.
-  if (/\beval\b/.test(skeleton)) {
-    for (const m of command.matchAll(EVAL)) {
-      const p = quotedPayload(command.slice(m.index! + m[0].length));
-      if (p) out.push({ label: 'the command passed to eval', payload: p });
-    }
-  }
+  if (/\beval\b/.test(skeleton)) carried(EVAL, 'the command passed to eval', 'eval');
   return out;
 }
 
@@ -178,19 +945,11 @@ export function unwrap(command: string, skeleton: string): Array<{ label: string
 // passed because the quoted word was stripped along with the data, and each
 // of the five rules could be walked around with an ordinary respelling.
 
-const R = String.raw;
-const BT = '`';
-
-/** Stands in for a quoted string that is data: an operand is there, its contents are not judged. */
-const OPAQUE = '\u0001';
-const SINGLE_WORD = /^[\w@%+=:,.\/~-]+$/;
-// Inside double quotes a variable is still part of the word: "$TMP/build", "${PID}".
-const SINGLE_WORD_WITH_VARIABLES = /^[\w@%+=:,.\/~${}-]+$/;
-const LIVE_IN_DOUBLE_QUOTES = /\$\([^()]*\)|`[^`]*`|\$\{?\w+\}?/g;
+const BT = TICK;
 
 /**
- * The command as the argument-reading rules see it. Quotes pair up exactly as
- * they do in stripQuoted, and then:
+ * The command as the argument-reading rules see it. Quotes are read as they are
+ * in stripQuoted, and then:
  *  - a quoted single word ('main', "nginx", "/var/www/x", "$TMP/x") is kept,
  *    quotes and all, so it can be read as an argument but never mistaken for
  *    a command;
@@ -200,22 +959,9 @@ const LIVE_IN_DOUBLE_QUOTES = /\$\([^()]*\)|`[^`]*`|\$\{?\w+\}?/g;
  * A backslash at the end of a line continues the command, so the two lines
  * are read as one, and a trailing `# comment` is not an argument.
  */
-function argSkeleton(command: string): string {
-  let out = dropHeredocBodies(command).replace(/\\\r?\n/g, ' ');
-  out = out.replace(/'([^']*)'/g, (quoted: string, body: string) => (SINGLE_WORD.test(body) ? quoted : OPAQUE));
-  out = out.replace(/"([^"]*)"/g, (quoted: string, body: string) => {
-    if (SINGLE_WORD_WITH_VARIABLES.test(body)) return quoted;
-    const live = body.match(LIVE_IN_DOUBLE_QUOTES);
-    if (!live) return OPAQUE;
-    // "$(pwd)"/node_modules is one word; anything longer is set apart.
-    return live.length === 1 && live[0] === body ? body : ` ${live.join(' ')} `;
-  });
-  return out.replace(/(^|\s)#[^\n]*/g, '$1');
-}
+const argSkeleton = (pieces: Piece[]): string => render(pieces, 'arguments');
 
 const unquote = (s: string): string => s.replace(/['"]/g, '');
-
-const RUNS_IN_DOUBLE_QUOTES = /\$\([^()]*\)|`[^`]*`/g;
 
 /**
  * The command as a remembered rule also has to see it (3.34.1). The shell
@@ -229,16 +975,7 @@ const RUNS_IN_DOUBLE_QUOTES = /\$\([^()]*\)|`[^`]*`/g;
  *    `git commit -m "do not npm publish yet"` stays silent.
  * A remembered pattern is tried against this and against the plain skeleton.
  */
-function wordView(command: string): string {
-  let out = dropHeredocBodies(command).replace(/\\\r?\n/g, ' ');
-  out = out.replace(/'([^']*)'/g, (_quoted: string, body: string) => (body === '' || SINGLE_WORD.test(body) ? body : ' '));
-  out = out.replace(/"([^"]*)"/g, (_quoted: string, body: string) => {
-    if (body === '' || SINGLE_WORD_WITH_VARIABLES.test(body)) return body;
-    const runs = body.match(RUNS_IN_DOUBLE_QUOTES);
-    return runs ? ` ${runs.join(' ')} ` : ' ';
-  });
-  return out;
-}
+const wordView = (pieces: Piece[]): string => render(pieces, 'words');
 
 // Where a command name can stand: at the start, after ; & | ( ) { } or a
 // newline, after $( or a backtick, behind a wrapper that runs its arguments,
@@ -251,6 +988,11 @@ const COMMAND_POSITION =
   R`|\b(?:do|then|else|elif|if|while|until)\s` +
   R`|\bssh\b(?:\s+-[a-zA-Z0-9]+(?:\s+[^\s-]\S*)?)*\s+(?:\S+@)?[\w.-]+\s` +
   R`)[^\S\n]*(?:\w+=\S*\s+)*\\?(?:[\w.~-]*\/)*`;
+
+// pwsh or powershell where a command stands, a Verb-Noun command, or $env:NAME.
+const POWERSHELL = new RegExp(
+  COMMAND_POSITION + R`(?:[\w.~:\\\/-]*[\\\/])?(?:pwsh|powershell)(?:\.exe)?(?![\w.-])|(?:^|[;|&({\n])\s*[A-Z][a-z]+-[A-Z][A-Za-z]+\b|\$env:\w`
+);
 
 // A command word that is not part of a longer word and not quoted. Rules 3
 // and 6 use this instead of COMMAND_POSITION: they have always matched the
@@ -477,8 +1219,7 @@ function killsLookedUpWorkers(args: string): boolean {
   return false;
 }
 
-function staticRules(command: string, skeleton: string): Verdict | null {
-  const args = argSkeleton(command);
+function staticRules(command: string, skeleton: string, args: string): Verdict | null {
 
   // Rule 1: never clobber a crontab. A crontab was destroyed three separate
   // times by `crontab -l | ... | crontab -` pipelines, each time silently
@@ -610,6 +1351,8 @@ interface RuleRun {
   /** Patterns already found invalid or slow for this command. */
   skip: Set<string>;
   faults: RuleFault[];
+  /** What was judged already at the same depth and has nothing to stop. */
+  clean: Set<string>;
 }
 
 function memoryRules(views: string[], rules: MemoryRule[], run: RuleRun): Verdict | null {
@@ -657,20 +1400,35 @@ function memoryRules(views: string[], rules: MemoryRule[], run: RuleRun): Verdic
   };
 }
 
-function judge(command: string, rules: MemoryRule[], depth: number, run: RuleRun): Verdict | null {
-  const skeleton = stripQuoted(command);
+function judge(command: string, rules: MemoryRule[], depth: number, run: RuleRun, nested = 0): Verdict | null {
+  const same = `${depth} ${nested} ${command}`;
+  if (run.clean.has(same)) return null;
+  const seen = new Set<string>();
+  for (const reading of readings(command)) {
+    const { pieces } = reading;
+    const skeleton = stripPieces(pieces);
+    const args = argSkeleton(pieces);
+    // A second reading that comes to the same thing is judged once.
+    const key = skeleton + '\0' + args;
+    if (seen.has(key)) continue;
+    seen.add(key);
 
-  const v = staticRules(command, skeleton) || (rules.length ? memoryRules([skeleton, wordView(command)], rules, run) : null);
-  if (v) return v;
+    const v = staticRules(command, skeleton, args) || (rules.length ? memoryRules([skeleton, wordView(pieces)], rules, run) : null);
+    if (v) return v;
+    if (depth >= MAX_DEPTH) continue;
 
-  if (depth < MAX_DEPTH) {
-    for (const { label, payload } of unwrap(command, skeleton)) {
+    for (const { label, payload } of unwrap(command, skeleton, reading)) {
       const inner = judge(payload, rules, depth + 1, run);
-      if (inner) {
-        return { ...inner, reason: `Inside ${label}: ${inner.reason}` };
-      }
+      if (inner) return { ...inner, reason: `Inside ${label}: ${inner.reason}` };
+    }
+    // "$(...)" runs too, whatever becomes of its output.
+    if (nested >= MAX_NESTING) continue;
+    for (const source of quotedSubstitutions(pieces)) {
+      const inner = judge(source, rules, depth, run, nested + 1);
+      if (inner) return { ...inner, reason: `Inside a command substitution: ${inner.reason}` };
     }
   }
+  run.clean.add(same);
   return null;
 }
 
@@ -682,7 +1440,7 @@ function judge(command: string, rules: MemoryRule[], depth: number, run: RuleRun
  * time) is appended to `faults` so the caller can log it.
  */
 export function decide(command: string, rules: MemoryRule[] = [], depth = 0, faults: RuleFault[] = []): Verdict | null {
-  return judge(command, rules, depth, { deadline: Date.now() + ALL_RULES_BUDGET_MS, skip: new Set(), faults });
+  return judge(command, rules, depth, { deadline: Date.now() + ALL_RULES_BUDGET_MS, skip: new Set(), faults, clean: new Set() });
 }
 
 // ── Rules from memory ─────────────────────────────────────────

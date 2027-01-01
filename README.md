@@ -19,6 +19,10 @@ Every rogue-Ai story is the same story: an Ai acted, and nothing stood between t
 
 ## What's New in v3
 
+### The Guard Reads Quotes as the Shell Does (v3.35.1)
+
+The guard now reads a command from left to right, the way the shell does. An apostrophe inside double quotes, an escaped quote or an apostrophe in a comment no longer hides the command that follows, so `git commit -m "it's a fix" && rm -rf /var/www` is stopped. A command inside `"$(...)"` is judged too. So is one inside `$(...)` in the lines of a heredoc that the shell expands. A dangerous command that is only quoted, in a commit message, a grep pattern or an echo, stays allowed.
+
 ### Profiles, a Recall Test and a Never-Store List (v3.35.0)
 
 - **Profiles.** `npx cogmemai-mcp profile use coding` adds eight short rules to the project in the current folder: what to remember, what not to save, when to look things up, and when to ask first. `setup` offers it at the end when you run it in a project folder, and the default answer is no. See [Profiles](#profiles).
